@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getSettings } from "../../lib/db";
@@ -7,6 +7,21 @@ import { apiErrorText, secretExists } from "../../lib/api";
 import { locale, t, type I18nKey } from "../../lib/i18n";
 import { extractNotionId, type Field } from "../../lib/notionMapping";
 import { MAP_KEYS, parseSyncError, type SyncError } from "../../lib/notionSync";
+import {
+  cancelNotionLogin,
+  clearNotionClient,
+  connectErrorText,
+  connectNotion,
+  databaseAccess,
+  disconnectNotion,
+  listNotionDatabases,
+  NO_AUTH,
+  notionAuthStatus,
+  notionTag,
+  saveNotionClient,
+  type NotionAuthStatus,
+  type SharedDatabase,
+} from "../../lib/notionAuth";
 import { getWeather, weatherLine, type WeatherState } from "../../lib/weather";
 import { PlaceSelect } from "../widgets/Places";
 import { ChunkyButton, Tag, Toggle, type TagTone } from "../../components/ui/controls";
@@ -126,10 +141,286 @@ function syncErrorText(e: SyncError): string[] {
   );
 }
 
+function useNotionAuth() {
+  const [auth, setAuth] = useState<NotionAuthStatus | null>(null);
+  const load = useCallback(() => {
+    notionAuthStatus()
+      .then(setAuth)
+      .catch(() => setAuth(NO_AUTH));
+  }, []);
+  useEffect(() => {
+    load();
+    const unlisteners = ["notion:auth", "secrets:changed", "notion:status"].map((e) => listen(e, load));
+    return () => {
+      for (const u of unlisteners) u.then((off) => off()).catch(console.error);
+    };
+  }, [load]);
+  return { auth, load };
+}
+
+/**
+ * "Connect Notion": the one-time setup (Bas's own public integration), then
+ * a browser login. Afterwards: who is connected, Disconnect, and whether the
+ * assignments and courses databases were shared.
+ */
+function NotionLogin({
+  auth,
+  reload,
+  ids,
+  onPick,
+}: {
+  auth: NotionAuthStatus;
+  reload: () => void;
+  ids: { assignments?: string; courses?: string };
+  onPick: (key: "notion_assignments_db_id" | "notion_courses_db_id", id: string) => void;
+}) {
+  // Write-only setup fields: emptied after saving, never shown again.
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [busy, setBusy] = useState<"client" | "connect" | "disconnect" | "check" | null>(null);
+  const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const [visible, setVisible] = useState<SharedDatabase[] | null>(null);
+
+  const check = useCallback(async () => {
+    setBusy("check");
+    try {
+      setVisible(await listNotionDatabases());
+    } catch (err) {
+      setVisible(null);
+      setMessage({ text: apiErrorText(err, "notion"), error: true });
+    }
+    setBusy(null);
+  }, []);
+  // Right after a login, and whenever the page opens connected.
+  useEffect(() => {
+    if (auth.connected) void check();
+    else setVisible(null);
+  }, [auth.connected, check]);
+
+  const saveSetup = async () => {
+    setBusy("client");
+    setMessage(null);
+    try {
+      await saveNotionClient(clientId, clientSecret);
+      setClientId("");
+      setClientSecret("");
+    } catch {
+      setMessage({ text: t("n.setupBad"), error: true });
+    }
+    setBusy(null);
+    reload();
+  };
+
+  // Set when Bas cancels (or changes the setup) mid-login: the login's own
+  // error is then not news.
+  const cancelled = useRef(false);
+
+  const connect = async () => {
+    cancelled.current = false;
+    setBusy("connect");
+    setMessage(null);
+    try {
+      const r = await connectNotion();
+      setMessage({ text: r.workspace ? t("n.connectedTo", { workspace: r.workspace }) : t("g.connected"), error: false });
+    } catch (err) {
+      if (!cancelled.current) setMessage({ text: t("g.connectFailed", { reason: connectErrorText(err) }), error: true });
+    }
+    setBusy((b) => (b === "connect" ? null : b));
+    reload();
+  };
+
+  const cancel = async () => {
+    cancelled.current = true;
+    await cancelNotionLogin().catch(console.error);
+  };
+
+  // Works while a login is waiting too: a wrong client id makes Notion show
+  // an error page that never comes back to Nox.
+  const changeSetup = async () => {
+    cancelled.current = true;
+    setBusy("client");
+    setMessage(null);
+    try {
+      await clearNotionClient();
+    } catch (err) {
+      setMessage({ text: apiErrorText(err, "notion"), error: true });
+    }
+    setBusy(null);
+    reload();
+  };
+
+  const disconnect = async () => {
+    setBusy("disconnect");
+    setMessage(null);
+    try {
+      const r = await disconnectNotion();
+      setMessage({ text: t(r.revoked ? "n.disconnected" : "n.disconnectedOffline"), error: false });
+    } catch (err) {
+      setMessage({ text: apiErrorText(err, "notion"), error: true });
+    }
+    setBusy(null);
+    reload();
+  };
+
+  const access = visible ? databaseAccess(ids, visible) : null;
+  const missing = access && (access.assignments === "missing" || access.courses === "missing");
+
+  return (
+    <div className="n-login">
+      {!auth.hasClient ? (
+        <form
+          className="g-setup"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveSetup();
+          }}
+        >
+          <span className="setting__label">{t("n.setupTitle")}</span>
+          <span className="setting__hint" id="n-setup-hint">
+            {t("n.setupHint", { uri: auth.redirectUri })}
+          </span>
+          <label htmlFor="n-client-id" className="sr-only">
+            {t("n.clientId")}
+          </label>
+          <input
+            id="n-client-id"
+            className="field"
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="n-setup-hint"
+            placeholder={t("n.clientId")}
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value)}
+          />
+          <label htmlFor="n-client-secret" className="sr-only">
+            {t("n.clientSecret")}
+          </label>
+          <input
+            id="n-client-secret"
+            className="field"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={t("n.clientSecret")}
+            value={clientSecret}
+            onChange={(e) => setClientSecret(e.target.value)}
+          />
+          <ChunkyButton
+            type="submit"
+            size="sm"
+            variant="secondary"
+            disabled={busy !== null || !clientId.trim() || !clientSecret.trim()}
+          >
+            {t("g.setupSave")}
+          </ChunkyButton>
+        </form>
+      ) : auth.connected ? (
+        <div className="sync-row">
+          <span>
+            {auth.workspace
+              ? t("n.connectedTo", { workspace: auth.workspace })
+              : t("g.connected")}
+            {auth.account ? <span className="muted"> · {auth.account}</span> : null}
+          </span>
+          <ChunkyButton size="sm" variant="secondary" disabled={busy !== null} onClick={() => void disconnect()}>
+            {t("g.disconnect")}
+          </ChunkyButton>
+        </div>
+      ) : (
+        <>
+          {auth.needsLogin && (
+            <p className="field-error" role="alert">
+              {t(auth.manualToken ? "n.needsLoginManual" : "n.needsLoginHint")}
+            </p>
+          )}
+          <div className="sync-row">
+            <span className="muted">{busy === "connect" ? t("n.connecting") : t("n.connectHint")}</span>
+            {busy === "connect" ? (
+              <ChunkyButton size="sm" variant="secondary" onClick={() => void cancel()}>
+                {t("n.cancel")}
+              </ChunkyButton>
+            ) : (
+              <ChunkyButton size="sm" disabled={busy !== null} onClick={() => void connect()}>
+                <i className="ti ti-login" aria-hidden="true" /> {t(auth.needsLogin ? "g.loginAgain" : "n.connect")}
+              </ChunkyButton>
+            )}
+          </div>
+          <button
+            type="button"
+            className="link-btn"
+            disabled={busy === "client" || busy === "disconnect"}
+            onClick={() => void changeSetup()}
+          >
+            {t("g.changeSetup")}
+          </button>
+        </>
+      )}
+
+      {message && (
+        <p className={message.error ? "field-error" : "muted"} role={message.error ? "alert" : "status"}>
+          {message.text}
+        </p>
+      )}
+
+      {auth.connected && visible && (
+        <div className="n-access">
+          {(["assignments", "courses"] as const).map((which) =>
+            access && access[which] !== "unset" ? (
+              <p key={which} className={access[which] === "ok" ? "muted" : "field-error"} role={access[which] === "ok" ? undefined : "alert"}>
+                {t(`int.notion.which.${which}`)}: {t(access[which] === "ok" ? "n.access.ok" : "n.access.missing")}
+              </p>
+            ) : null,
+          )}
+          {missing && <p className="muted">{t("n.access.howTo")}</p>}
+          {visible.length === 0 ? (
+            <p className="field-error" role="alert">
+              {t("n.access.none")}
+            </p>
+          ) : (
+            <details className="mapping" open={!ids.assignments}>
+              <summary className="mapping__summary">{t("n.shared", { n: visible.length })}</summary>
+              <ul className="lists">
+                {visible.map((d) => (
+                  <li key={d.id} className="feed">
+                    <span className="feed__name">{d.title || t("n.untitled")}</span>
+                    <div className="secret__row">
+                      <ChunkyButton
+                        size="sm"
+                        variant="secondary"
+                        disabled={ids.assignments === d.id}
+                        onClick={() => onPick("notion_assignments_db_id", d.id)}
+                      >
+                        {t("n.useAssignments")}
+                      </ChunkyButton>
+                      <ChunkyButton
+                        size="sm"
+                        variant="secondary"
+                        disabled={ids.courses === d.id}
+                        onClick={() => onPick("notion_courses_db_id", d.id)}
+                      >
+                        {t("n.useCourses")}
+                      </ChunkyButton>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          <button type="button" className="link-btn" disabled={busy !== null} onClick={() => void check()}>
+            {t(busy === "check" ? "n.checking" : "n.checkAgain")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function NotionCard() {
   const keys = ["notion_assignments_db_id", "notion_courses_db_id", "notion_last_sync_at", "notion_last_error", ...Object.values(MAP_KEYS)];
   const { values, save } = useSettingValues(keys, ["notion:status"]);
-  const tokenSaved = useSecretSaved("notion_token");
+  const manualSaved = useSecretSaved("notion_token");
+  const { auth, load: reloadAuth } = useNotionAuth();
+  const tokenSaved = manualSaved || !!auth?.connected;
   const [counts, setCounts] = useState({ assignments: 0, courses: 0 });
   const [syncing, setSyncing] = useState(false);
   const [badId, setBadId] = useState<string | null>(null);
@@ -164,22 +455,28 @@ function NotionCard() {
     void save(key, id).then(() => tokenSaved && syncNow());
   };
 
-  if (!values) return null;
+  if (!values || !auth) return null;
   const error = parseSyncError(values.notion_last_error);
   const problems = error ? syncErrorText(error) : [];
   const configured = tokenSaved && !!values.notion_assignments_db_id;
-  const status =
-    configured && problems.length > 0
-      ? { tone: "warn" as const, label: "int.attention" as const }
-      : configured && values.notion_last_sync_at
-        ? { tone: "done" as const, label: "int.connected" as const }
-        : { tone: "neutral" as const, label: "int.notConnected" as const };
+  const status = notionTag(auth, { configured, problems: problems.length > 0, synced: !!values.notion_last_sync_at });
 
   return (
     <ServiceCard icon="ti-notebook" name="Notion" status={status} about="int.notion">
-      <SettingRow label={t("int.notion.token")} hint={t("int.notion.tokenHint")} htmlFor="int-notion-token">
-        <SecretField id="int-notion-token" name="notion_token" />
-      </SettingRow>
+      <NotionLogin
+        auth={auth}
+        reload={reloadAuth}
+        ids={{ assignments: values.notion_assignments_db_id, courses: values.notion_courses_db_id }}
+        onPick={(key, id) => void save(key, id).then(syncNow)}
+      />
+      {/* The manual internal-integration token: the old way, still supported. */}
+      <details className="mapping" open={manualSaved && !auth.connected}>
+        <summary className="mapping__summary">{t("n.advanced")}</summary>
+        <p className="muted">{t(auth.connected && manualSaved ? "n.advancedBoth" : "n.advancedHint")}</p>
+        <SettingRow label={t("int.notion.token")} hint={t("int.notion.tokenHint")} htmlFor="int-notion-token">
+          <SecretField id="int-notion-token" name="notion_token" />
+        </SettingRow>
+      </details>
       {(["notion_assignments_db_id", "notion_courses_db_id"] as const).map((key) => (
         <SettingRow
           key={key}
@@ -511,13 +808,15 @@ function GoogleCalendarCard() {
   const { values, save } = useSettingValues(["calendar_nudge_minutes", "google_can_create"]);
   const [status, setStatus] = useState<GoogleStatus | null>(null);
   const [sources, setSources] = useState<CalendarSource[]>([]);
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
+  // The one-time setup field (Nox's OAuth client file), write-only.
+  const [setup, setSetup] = useState("");
   const [busy, setBusy] = useState<"client" | "connect" | "disconnect" | null>(null);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
 
   const load = useCallback(() => {
-    googleStatus().then(setStatus).catch(() => setStatus({ hasClient: false, connected: false }));
+    googleStatus()
+      .then(setStatus)
+      .catch(() => setStatus({ hasClient: false, connected: false, needsLogin: false, account: null }));
     getSources().then(setSources).catch(console.error);
   }, []);
   useEffect(() => {
@@ -530,23 +829,23 @@ function GoogleCalendarCard() {
 
   if (!values || !status) return null;
   const failing = sources.some((s) => s.enabled && s.last_error);
-  const tag = !status.connected
-    ? { tone: "neutral" as const, label: "int.notConnected" as const }
-    : failing
-      ? { tone: "warn" as const, label: "int.attention" as const }
-      : { tone: "done" as const, label: "int.connected" as const };
+  const tag = status.needsLogin
+    ? { tone: "warn" as const, label: "g.needsLogin" as const }
+    : !status.connected
+      ? { tone: "neutral" as const, label: "int.notConnected" as const }
+      : failing
+        ? { tone: "warn" as const, label: "int.attention" as const }
+        : { tone: "done" as const, label: "int.connected" as const };
 
-  const saveClient = async () => {
+  const saveSetup = async () => {
     setBusy("client");
     setMessage(null);
     try {
-      await saveGoogleClient(clientId, clientSecret);
-      // Write-only: the fields empty and never show the values again.
-      setClientId("");
-      setClientSecret("");
-      setMessage({ text: t("g.clientSaved"), error: false });
+      await saveGoogleClient(setup);
+      // Write-only: the field empties and the setup is never shown again.
+      setSetup("");
     } catch {
-      setMessage({ text: t("g.badClient"), error: true });
+      setMessage({ text: t("g.setupBad"), error: true });
     }
     setBusy(null);
     load();
@@ -581,68 +880,61 @@ function GoogleCalendarCard() {
 
   return (
     <ServiceCard icon="ti-calendar" name={t("g.title")} status={tag} about="g.about">
-      {!status.connected && (
-        <>
-          <p className="muted">{t("g.setupHint")}</p>
-          <form
-            className="feed-add"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void saveClient();
-            }}
-          >
-            <label htmlFor="g-client-id" className="sr-only">
-              {t("g.clientId")}
-            </label>
-            <input
-              id="g-client-id"
-              className="field"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder={status.hasClient ? `${t("g.clientId")} · ${t("g.clientSaved")}` : t("g.clientId")}
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-            />
-            <label htmlFor="g-client-secret" className="sr-only">
-              {t("g.clientSecret")}
-            </label>
-            <input
-              id="g-client-secret"
-              type="password"
-              className="field"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder={t("g.clientSecret")}
-              value={clientSecret}
-              onChange={(e) => setClientSecret(e.target.value)}
-            />
-            <ChunkyButton type="submit" size="sm" variant="secondary" disabled={busy !== null || !clientId.trim() || !clientSecret.trim()}>
-              {t("g.saveClient")}
-            </ChunkyButton>
-          </form>
-          <p className="muted">{t("g.clientHint")}</p>
-        </>
-      )}
-
-      <div className="sync-row">
-        <span className="muted">{busy === "connect" ? t("g.connecting") : status.connected ? t("g.connected") : t("g.connectHint")}</span>
-        {status.connected ? (
+      {!status.hasClient ? (
+        // Once, before the first login: Nox's own OAuth client, not a token.
+        <form
+          className="g-setup"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveSetup();
+          }}
+        >
+          <label htmlFor="g-setup" className="setting__label">
+            {t("g.setupTitle")}
+          </label>
+          <span className="setting__hint" id="g-setup-hint">
+            {t("g.setupHint")}
+          </span>
+          <textarea
+            id="g-setup"
+            className="field g-setup__field"
+            rows={3}
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="g-setup-hint"
+            placeholder={t("g.setupField")}
+            value={setup}
+            onChange={(e) => setSetup(e.target.value)}
+          />
+          <ChunkyButton type="submit" size="sm" variant="secondary" disabled={busy !== null || !setup.trim()}>
+            {t("g.setupSave")}
+          </ChunkyButton>
+        </form>
+      ) : status.connected ? (
+        <div className="sync-row">
+          <span>{status.account ? t("g.connectedAs", { account: status.account }) : t("g.connected")}</span>
           <ChunkyButton size="sm" variant="secondary" disabled={busy !== null} onClick={() => void disconnect()}>
             {t("g.disconnect")}
           </ChunkyButton>
-        ) : (
-          <span className="lists__confirm">
-            {status.hasClient && (
-              <ChunkyButton size="sm" variant="quiet" disabled={busy !== null} onClick={() => void removeGoogleClient().then(load)}>
-                {t("g.removeClient")}
-              </ChunkyButton>
-            )}
-            <ChunkyButton size="sm" disabled={busy !== null || !status.hasClient} onClick={() => void connect()}>
-              {t("g.connect")}
+        </div>
+      ) : (
+        <>
+          {status.needsLogin && (
+            <p className="field-error" role="alert">
+              {t("g.needsLoginHint")}
+            </p>
+          )}
+          <div className="sync-row">
+            <span className="muted">{busy === "connect" ? t("g.connecting") : t("g.connectHint")}</span>
+            <ChunkyButton size="sm" disabled={busy !== null} onClick={() => void connect()}>
+              <i className="ti ti-brand-google" aria-hidden="true" /> {t(status.needsLogin ? "g.loginAgain" : "g.login")}
             </ChunkyButton>
-          </span>
-        )}
-      </div>
+          </div>
+          <button type="button" className="link-btn" disabled={busy !== null} onClick={() => void removeGoogleClient().then(load)}>
+            {t("g.changeSetup")}
+          </button>
+        </>
+      )}
       {status.connected && values.google_can_create === "false" && <p className="field-error">{t("g.cantCreate")}</p>}
       {message && (
         <p className={message.error ? "field-error" : "muted"} role={message.error ? "alert" : "status"}>

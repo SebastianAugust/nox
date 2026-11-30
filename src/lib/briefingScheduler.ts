@@ -11,7 +11,7 @@ import { renderBriefing, shouldShowBriefing, type BriefingData } from "./briefin
 import { describeDue, urgencyText } from "./commands";
 import { urgency } from "./deadlines";
 import { locale, t } from "./i18n";
-import { quickReply } from "./ollama";
+import { quickReply } from "./ai";
 import { getWeather, weatherLine } from "./weather";
 import { getEvents } from "./calendar";
 import { eventsOn, localClock } from "./calendarLogic";
@@ -75,7 +75,7 @@ export async function gatherBriefing(now = new Date()): Promise<BriefingData> {
 /** The friendly first line: the model if it answers quickly, else a static one. */
 async function opener(name: string): Promise<string> {
   const fallback = t("brief.opener", { name });
-  const line = await quickReply(t("brief.openerPrompt", { name }), OPENER_TIMEOUT_MS);
+  const line = await quickReply("briefing", t("brief.openerPrompt", { name }), OPENER_TIMEOUT_MS);
   // One or two sentences only; anything longer is not an opener.
   return line && line.length <= 220 ? line : fallback;
 }

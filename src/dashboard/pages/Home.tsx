@@ -21,6 +21,7 @@ import { getWeather, weatherKind, type WeatherState } from "../../lib/weather";
 import { listen } from "@tauri-apps/api/event";
 import { PlaceSelect } from "../widgets/Places";
 import TodaySchedule from "../widgets/TodaySchedule";
+import NowPlayingCard from "../widgets/NowPlaying";
 import BackupNotice from "../widgets/BackupNotice";
 import type { Appearance } from "../../lib/theme";
 import { pickSuggestion, type Suggestion } from "../../lib/homeMessage";
@@ -203,6 +204,8 @@ export default function PageHome({ appearance }: { appearance: Appearance }) {
         <BackupNotice offer />
 
         <TodaySchedule />
+
+        <NowPlayingCard />
 
         <div className="home-grid">
           <Card

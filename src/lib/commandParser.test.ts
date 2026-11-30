@@ -275,3 +275,22 @@ describe("/jadwal", () => {
     );
   });
 });
+
+describe("/lagu", () => {
+  it("parses /lagu and /song with nothing else", () => {
+    expect(parseCommand("/lagu", NOW)).toEqual({ kind: "song" });
+    expect(parseCommand("/song", NOW)).toEqual({ kind: "song" });
+    expect(parseCommand("/LAGU@NoxBot", NOW)).toEqual({ kind: "song" });
+  });
+
+  it("answers with title, artist and status only", () => {
+    expect(renderResult({ kind: "song", title: "Some Song", artist: "Some Band", status: "playing" }, tr)).toBe(
+      'cmd.song.playing {"track":"Some Song · Some Band"}',
+    );
+    expect(renderResult({ kind: "song", title: "Podcast", artist: "", status: "paused" }, tr)).toBe(
+      'cmd.song.paused {"track":"Podcast"}',
+    );
+    expect(renderResult({ kind: "songNone" }, tr)).toBe("cmd.song.none");
+    expect(renderResult({ kind: "songOff" }, tr)).toBe("cmd.song.off");
+  });
+});

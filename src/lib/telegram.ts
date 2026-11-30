@@ -6,7 +6,7 @@ import { asApiError, secretExists } from "./api";
 import { parseCommand, renderResult } from "./commands";
 import { runCommand } from "./commandRunner";
 import { t } from "./i18n";
-import { chat, HISTORY_LIMIT, type ChatMessage } from "./ollama";
+import { chat, HISTORY_LIMIT, type ChatMessage } from "./ai";
 import { addPlace } from "./places";
 import { captureEnabled, propose } from "./capture";
 import { cancelOffer, confirmAction, offerCapture, type Offer } from "./confirmations";

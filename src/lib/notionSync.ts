@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getDb, getSettings } from "./db";
 import { setSetting } from "./db-helpers";
-import { asApiError, secretExists, type ApiError } from "./api";
+import { asApiError, type ApiError } from "./api";
+import { hasNotionToken, notionAuthStatus } from "./notionAuth";
 import { applyOutboxOverlay, flushOutbox } from "./notionOutbox";
 import {
   mapAssignment,
@@ -135,7 +136,8 @@ export function syncNotion(): Promise<void> {
     try {
       const config = await getSettings(SETTING_KEYS);
       const assignmentsDb = config.notion_assignments_db_id?.trim();
-      if (!assignmentsDb || !(await secretExists("notion_token"))) {
+      // Either token works: the OAuth login or the manual one (Rust picks).
+      if (!assignmentsDb || !hasNotionToken(await notionAuthStatus())) {
         throw new SyncFailure({ kind: "notConfigured" });
       }
       // A unique stamp for this run marks every row it saw.
@@ -184,6 +186,9 @@ export function startNotionSync(onSynced: () => void): () => void {
     listen<{ name?: string }>("secrets:changed", ({ payload }) => {
       if (payload?.name === "notion_token") run();
     }),
+    // Connected, disconnected, or a login that ended (the manual token may
+    // take over): sync with whatever token is there now.
+    listen("notion:auth", run),
   ];
   return () => {
     clearInterval(timer);

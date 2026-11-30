@@ -56,6 +56,21 @@ pub enum ApiError {
     WritesOff,
     /// Notion: 403 on a write; the integration lacks Update/Insert content.
     ReadOnly,
+    /// AI: the provider is off, or sending this feature to the cloud is off.
+    /// Nothing was sent.
+    AiOff,
+    /// AI: Nox's own calls-per-day limit is reached. Nothing was sent.
+    DailyLimit,
+    /// AI: the provider's rate limit or quota (429), or Nox's per-minute
+    /// pacing. No request is sent again before `seconds` have passed.
+    Cooldown { seconds: u64 },
+    /// AI: 402, the prepaid credit balance is used up. Not retried.
+    NoCredit,
+    /// AI: the provider failed (5xx).
+    ProviderDown { status: u16 },
+    /// AI: the chosen model was not found (404) or cannot serve this
+    /// request (400 naming the model).
+    ModelUnsupported { status: u16 },
 }
 
 impl From<reqwest::Error> for ApiError {

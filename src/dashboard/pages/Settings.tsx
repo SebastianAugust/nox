@@ -11,6 +11,8 @@ import { SettingRow, TextSetting } from "../widgets/SettingControls";
 import { PlacesManager } from "../widgets/Places";
 import { ListsManager } from "../widgets/ListsManager";
 import BackupSettings from "../widgets/BackupSettings";
+import MusicSettings, { MUSIC_SETTING_KEYS } from "../widgets/MusicSettings";
+import AiSettings, { AI_SETTING_KEYS_UI } from "../widgets/AiSettings";
 
 const TEXT_SETTINGS = [
   { key: "user_name", label: "set.userName" },
@@ -63,6 +65,8 @@ const ALL_SETTING_KEYS = [
   ...FEATURE_SETTINGS.map((s) => s.key),
   ...TIME_SETTINGS.map((s) => s.key),
   ...CHOICE_SETTINGS.map((s) => s.key),
+  ...MUSIC_SETTING_KEYS,
+  ...AI_SETTING_KEYS_UI,
 ];
 
 export default function PageSettings() {
@@ -164,6 +168,14 @@ export default function PageSettings() {
             </SettingRow>
           ))}
         </div>
+      </Card>
+
+      <Card title={t("set.ai")}>
+        <AiSettings values={values} save={(key, value) => void save(key, value)} />
+      </Card>
+
+      <Card title={t("set.music")}>
+        <MusicSettings values={values} save={(key, value) => void save(key, value)} />
       </Card>
 
       <Card title={t("lists.title")}>

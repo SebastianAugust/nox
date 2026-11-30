@@ -43,3 +43,8 @@ tauri-plugin-notification = "2"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
+
+# Now playing (queue 06): Windows' own media sessions (SMTC) and the album-art
+# resize are WinRT APIs. Same version Tauri already pulls in, so no second copy.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Foundation", "Media_Control", "Storage_Streams", "Graphics_Imaging", "Win32_System_WinRT"] }

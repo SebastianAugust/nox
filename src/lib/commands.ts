@@ -136,6 +136,8 @@ export type Command =
   | { kind: "stop" }
   | { kind: "status" }
   | { kind: "weather" }
+  /** What is playing (title, artist, status); never lyrics. */
+  | { kind: "song" }
   | { kind: "place"; name?: string }
   | { kind: "schedule"; range: "today" | "tomorrow" | "week" }
   | { kind: "help" }
@@ -145,7 +147,7 @@ export type Command =
   | { kind: "unknown"; name: string };
 
 // Indonesian name first, English aliases after. Telegram's menu sends /start.
-type Bare = "stop" | "status" | "weather" | "help" | "clear" | "dashboard";
+type Bare = "stop" | "status" | "weather" | "song" | "help" | "clear" | "dashboard";
 type WithArg = "tasks" | "todo" | "done" | "remindAny" | "focus" | "place" | "schedule" | "event";
 const ALIASES: Record<string, Bare | WithArg> = {
   tugas: "tasks",
@@ -164,6 +166,8 @@ const ALIASES: Record<string, Bare | WithArg> = {
   status: "status",
   cuaca: "weather",
   weather: "weather",
+  lagu: "song",
+  song: "song",
   lokasi: "place",
   jadwal: "schedule",
   schedule: "schedule",
@@ -381,6 +385,9 @@ export type CommandResult =
       next: TaskItem | null;
     }
   | { kind: "weather"; line: string | null }
+  | { kind: "song"; title: string; artist: string; status: "playing" | "paused" }
+  | { kind: "songNone" }
+  | { kind: "songOff" }
   | { kind: "placeShow"; name: string; detail: string; others: string[] }
   | { kind: "placeSwitched"; name: string; line: string | null }
   | { kind: "placeMissing"; name: string; names: string[] }
@@ -554,6 +561,14 @@ export function renderResult(r: CommandResult, tr: Translate, now = new Date()):
       return tr("cmd.place.none");
     case "weather":
       return r.line ?? tr("cmd.weather.none");
+    case "song": {
+      const track = [r.title, r.artist].filter(Boolean).join(" · ");
+      return tr(r.status === "playing" ? "cmd.song.playing" : "cmd.song.paused", { track });
+    }
+    case "songNone":
+      return tr("cmd.song.none");
+    case "songOff":
+      return tr("cmd.song.off");
     case "help":
       return tr(r.telegram ? "cmd.help.telegram" : "cmd.help");
     case "cleared":

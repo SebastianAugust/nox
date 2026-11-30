@@ -156,3 +156,51 @@
   pointer-events: none;
   animation: nox-halo-in var(--dur-slow) var(--ease-out);
 }
+
+/*
+ * Now-playing strip above the sprite (queue 06). Fixed block size: App.tsx
+ * grows the window by this plus the column gap (STRIP_HEIGHT = 44 + 12).
+ * No data-hit, so it never takes a click.
+ */
+.np-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  inline-size: 100%;
+  block-size: var(--control-lg); /* 44px */
+  padding: 0 var(--sp-6);
+  border-radius: var(--r-small);
+  background: var(--overlay);
+  border: 2px solid var(--line);
+  flex: none;
+}
+
+.np-strip__icon {
+  flex: none;
+  color: var(--bolt);
+  font-size: var(--fs-lg);
+}
+
+.np-strip__text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.np-strip__track,
+.np-strip__line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: var(--lh-tight);
+}
+
+.np-strip__track {
+  color: var(--text-dim);
+  font-size: var(--fs-2xs);
+}
+
+.np-strip__line {
+  color: var(--accent);
+  font-size: var(--fs-xs);
+}

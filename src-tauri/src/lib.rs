@@ -1,13 +1,18 @@
+mod ai;
 mod backup;
 mod calendar;
 mod db;
 mod google;
 mod http;
+mod lyrics;
 mod notion;
+mod notion_auth;
+mod nowplaying;
 mod ollama;
 mod pet;
 mod secrets;
 mod telegram;
+mod token_exchange;
 mod weather;
 
 use std::sync::Mutex;
@@ -208,6 +213,18 @@ fn migrations() -> Vec<Migration> {
             sql: include_str!("../migrations/0010_google_calendar.sql"),
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 11,
+            description: "now playing and lyrics cache",
+            sql: include_str!("../migrations/0011_now_playing.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 12,
+            description: "ai provider: usage count and settings",
+            sql: include_str!("../migrations/0012_ai_provider.sql"),
+            kind: MigrationKind::Up,
+        },
     ]
 }
 
@@ -236,6 +253,9 @@ pub fn run() {
         .manage(hold_state)
         .manage(ollama::OllamaRequests::default())
         .manage(pet::HitRegions::default())
+        .manage(nowplaying::NowPlayingState::default())
+        .manage(lyrics::LyricsLock::default())
+        .manage(ai::AiState::default())
         // Migrations run once at startup for the preloaded database (see
         // `plugins.sql.preload` in tauri.conf.json), before any window queries.
         // Never edit a released migration; add the next number instead.
@@ -255,6 +275,8 @@ pub fn run() {
                 }
             }
             pet::start_click_through(app.handle());
+            // What is playing (Windows media sessions), for Home, the pet strip and /lagu.
+            nowplaying::start(app.handle());
 
             sync_autostart(app.handle());
             // The daily backup (first start of the day), in the background.
@@ -337,6 +359,13 @@ pub fn run() {
             notion::notion_set_done,
             notion::notion_create_assignment,
             notion::notion_update_assignment,
+            notion_auth::notion_auth_status,
+            notion_auth::notion_set_client,
+            notion_auth::notion_clear_client,
+            notion_auth::notion_connect,
+            notion_auth::notion_cancel_login,
+            notion_auth::notion_disconnect,
+            notion_auth::notion_list_databases,
             weather::weather_geocode,
             weather::weather_fetch,
             weather::location_detect,
@@ -362,7 +391,18 @@ pub fn run() {
             telegram::telegram_send,
             telegram::telegram_typing,
             telegram::telegram_send_buttons,
-            telegram::telegram_answer_callback
+            telegram::telegram_answer_callback,
+            nowplaying::nowplaying_get,
+            lyrics::lyrics_get,
+            ai::ai_generate,
+            ai::ai_stream,
+            ai::ai_cancel,
+            ai::ai_status,
+            ai::ai_set_key,
+            ai::ai_clear_key,
+            ai::ai_models,
+            ai::ai_test,
+            ai::ai_open_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

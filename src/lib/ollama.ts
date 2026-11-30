@@ -65,6 +65,16 @@ async function readPromptSettings(): Promise<PromptSettings> {
   };
 }
 
+/**
+ * Nox's chat persona, for any provider. For a cloud provider (`cloud`) the
+ * user's location is left out: it is not needed to answer and stays on the
+ * PC. The name and the current date/time are sent so replies can use them.
+ */
+export async function chatSystemPrompt(cloud: boolean): Promise<string> {
+  const s = await readPromptSettings();
+  return getSystemPrompt(cloud ? { ...s, location: "not shared" } : s);
+}
+
 // Built fresh on every request so the model always sees the real current
 // time/date in the user's timezone.
 function getSystemPrompt({ name, location, timeZone, language }: PromptSettings): string {
@@ -150,10 +160,10 @@ let nextRequestId = 1;
 /**
  * One structured answer from the local model: temperature 0, `format` set
  * to a JSON schema, a hard timeout. Resolves the parsed JSON content, or
- * rejects (Ollama off, model missing, timeout, not JSON). For capture and
- * step suggestions; the caller validates the shape.
+ * rejects (Ollama off, model missing, timeout, not JSON). The Ollama
+ * provider's `json` (ai.ts); the caller validates the shape.
  */
-export async function askJson(system: string, user: string, schema: object, timeoutMs: number): Promise<unknown> {
+export async function ollamaJson(system: string, user: string, schema: object, timeoutMs: number): Promise<unknown> {
   const s = await getSettings(["ollama_model"]).catch(() => ({}) as Record<string, string>);
   const requestId = nextRequestId++;
   const body = {
@@ -201,37 +211,8 @@ export async function askJson(system: string, user: string, schema: object, time
 }
 
 /**
- * One short reply with a hard deadline, or null (Ollama off, slow, cut off or
- * failing). Used for the briefing's friendly opener; callers always have a
- * static fallback, so nothing depends on the model.
- */
-export function quickReply(prompt: string, timeoutMs: number): Promise<string | null> {
-  const controller = new AbortController();
-  let expired = false;
-  const timer = setTimeout(() => {
-    expired = true;
-    controller.abort();
-  }, timeoutMs);
-  return new Promise((resolve) => {
-    void chat(
-      prompt,
-      [],
-      controller,
-      () => {},
-      (reply, cutOff) => {
-        clearTimeout(timer);
-        resolve(expired || cutOff || !reply.trim() ? null : reply.trim());
-      },
-      () => {
-        clearTimeout(timer);
-        resolve(null);
-      },
-    );
-  });
-}
-
-/**
- * Stream a chat completion from Ollama.
+ * Stream a chat completion from Ollama (the Ollama provider's `stream`,
+ * ai.ts). `system` is the persona from `chatSystemPrompt`.
  *
  * The HTTP request runs in Rust (`ollama_chat`), not in the webview: a release
  * build's page origin is http://tauri.localhost, which Ollama's default CORS
@@ -248,7 +229,8 @@ export function quickReply(prompt: string, timeoutMs: number): Promise<string | 
  * gets a bubble-safe message on failure, or a timeout before any text.
  * Exactly one of `onDone` / `onError` fires.
  */
-export async function chat(
+export async function ollamaChat(
+  system: string,
   message: string,
   history: ChatMessage[],
   controller: AbortController,
@@ -262,7 +244,7 @@ export async function chat(
   const body = {
     model,
     messages: [
-      { role: "system", content: getSystemPrompt(settings) },
+      { role: "system", content: system },
       ...history.slice(-HISTORY_LIMIT),
       { role: "user", content: message },
     ],

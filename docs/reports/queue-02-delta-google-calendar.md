@@ -186,3 +186,49 @@ Extra for this delta:
 - A capture from step 03 ("ingetin besok jam 7 bayar kos") in Telegram: Confirm now works.
 - An `/event` card left for over 10 minutes says it expired.
 - If the app stays in Testing, reconnect after 7 days.
+
+## Follow-up: login UX (Integrations → Google Calendar)
+
+Changed after the delta above, at Bas's request: no token is ever typed or pasted.
+
+- **One-time setup**: a single field for Nox's OAuth client, before the first login. It takes
+  the client file Google offers for download (`{"installed": {...}}`) or just the client ID. It
+  is stored in Credential Manager and never shown again. A "web" client, broken JSON, or
+  anything that is not a `….apps.googleusercontent.com` ID is refused. This replaces the two
+  client id/secret fields. The client secret is now optional, sent only when the file has
+  one.
+- **Login with Google** is then the only control. Logged in, the card shows **Connected as
+  \<email\>** and **Disconnect**. The email is the primary calendar's id (`GET
+  calendars/primary`, no extra scope), kept in the setting `google_account`.
+- **Login needed again**: when Google refuses the refresh token (expired, for example after 7
+  days in Testing, or revoked):
+  - Rust deletes the useless token and sets `google_auth_state` = `expired`.
+  - The card shows a warning tag, the reason, and **Login again**.
+  - Sync marks the Google calendars stale and keeps their events.
+  - Disconnect is "logged out", not "needs login".
+- "Change setup" (logged out only) forgets the client.
+- `/event` without a login now says "Log in to Google Calendar first".
+
+Files: `src-tauri/src/google.rs`, `src/lib/googleCalendar.ts`, `src/dashboard/pages/Integrations.tsx`,
+`src/lib/i18n.ts`, `src/styles/dashboard.css`, `src/lib/googleCalendar.test.ts`,
+`src/lib/captureEvent.test.ts`, `docs/GOOGLE_SETUP.md`, `docs/ARCHITECTURE.md`. No migration
+(the two new settings are written when needed).
+
+Tests: the setup field (downloaded file, bare ID, web client, broken JSON, bad secret, a
+pasted user token refused); the secret sent only when present; the account read from the
+primary calendar; "log in again" only after a login ended (not after Disconnect or before the
+first login); the sync keeps events and marks them stale when a login is needed.
+
+Not tested live:
+- Whether Google accepts a login with only a client ID (no secret) for a Desktop client. The
+  guide says to paste the whole JSON if it refuses.
+- The exact name of the console's "Download JSON" button.
+
+Gate after this change: `tsc`, `build`, `npm test` 257, `cargo check`, `cargo test` 59.
+
+Checklist additions:
+- Before setup the card shows only the setup field. After it, only **Login with Google**.
+- After login: "Connected as \<your address\>".
+- Remove Nox at myaccount.google.com/permissions, wait for the next sync (or Sync now): the card
+  says **Login needed again**, Home marks the schedule as maybe out of date, and **Login again**
+  works.

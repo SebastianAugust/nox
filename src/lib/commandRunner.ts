@@ -3,6 +3,7 @@ import {
   addReminder,
   clearConversation,
   getOpenAssignments,
+  getSetting,
   getTodosFiltered,
   todayLocal,
   type AssignmentRow,
@@ -19,6 +20,7 @@ import { getActivePlace, getPlaces, placeDetail, setActivePlace } from "./places
 import { urgency } from "./deadlines";
 import { getPomodoroSnapshot, type PomCommand } from "./pomodoroEngine";
 import { getWeather, weatherLine } from "./weather";
+import { getNowPlaying } from "./nowPlaying";
 
 /**
  * Carries out a parsed command, for the pet chat and Telegram alike. Runs in
@@ -172,6 +174,13 @@ export async function runCommand(cmd: Command, channel: Channel, now = new Date(
       case "weather": {
         const w = await getWeather();
         return { kind: "weather", line: w ? weatherLine(w) : null };
+      }
+      case "song": {
+        // Title, artist and status only; lyrics never go over Telegram.
+        if ((await getSetting("nowplaying_enabled")) === "false") return { kind: "songOff" };
+        const np = await getNowPlaying();
+        if (!np.active) return { kind: "songNone" };
+        return { kind: "song", title: np.title, artist: np.artist, status: np.status === "playing" ? "playing" : "paused" };
       }
       case "schedule": {
         const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (cmd.range === "tomorrow" ? 1 : 0));

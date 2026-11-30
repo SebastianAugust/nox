@@ -24,6 +24,20 @@ pub const GOOGLE_CLIENT_SECRET: &str = "google_client_secret";
 pub const GOOGLE_REFRESH_TOKEN: &str = "google_refresh_token";
 const GOOGLE: [&str; 3] = [GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN];
 
+/// Notion OAuth ("Connect Notion"): the public integration's client id and
+/// secret Bas pasted, and the access/refresh tokens. Only `notion_auth.rs`
+/// reads or writes these; the secret_* commands cannot, and no command
+/// returns them.
+pub const NOTION_CLIENT_ID: &str = "notion_client_id";
+pub const NOTION_CLIENT_SECRET: &str = "notion_client_secret";
+pub const NOTION_OAUTH_TOKEN: &str = "notion_oauth_token";
+pub const NOTION_OAUTH_REFRESH: &str = "notion_oauth_refresh";
+const NOTION_OAUTH: [&str; 4] = [NOTION_CLIENT_ID, NOTION_CLIENT_SECRET, NOTION_OAUTH_TOKEN, NOTION_OAUTH_REFRESH];
+
+/// The Gemini API key. Only `ai.rs` reads or writes it; the secret_*
+/// commands cannot, and no command returns it.
+pub const GEMINI_API_KEY: &str = "gemini_api_key";
+
 /// Calendar feed URLs (`calendar_feed_<id>`) are secrets too, but only the
 /// calendar module touches them; the secret_* commands cannot.
 fn is_calendar(name: &str) -> bool {
@@ -32,7 +46,7 @@ fn is_calendar(name: &str) -> bool {
 }
 
 fn entry(name: &str) -> Result<Entry, String> {
-    if !ALLOWED.contains(&name) && !is_calendar(name) && !GOOGLE.contains(&name) {
+    if !ALLOWED.contains(&name) && !is_calendar(name) && !GOOGLE.contains(&name) && !NOTION_OAUTH.contains(&name) && name != GEMINI_API_KEY {
         return Err("unknown secret".into());
     }
     Entry::new(SERVICE, name).map_err(|_| "credential store unavailable".into())

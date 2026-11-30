@@ -102,7 +102,7 @@ describe("event confirmation through pending actions", () => {
 
   const google = (connected: boolean): GoogleApi => ({
     async status() {
-      return { hasClient: true, connected };
+      return { hasClient: true, connected, needsLogin: false, account: null };
     },
     async calendars() {
       return [];

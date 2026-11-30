@@ -5,14 +5,16 @@ import { CAPTURE_TIMEOUT_MS, extractIntent, proposalAsQuickAdd, STEPS_SCHEMA, ST
 import { toUtcStamp } from "./commands";
 import { describeDue } from "./commands";
 import { t } from "./i18n";
-import { askJson } from "./ollama";
+import { askJson } from "./ai";
 import { createFromQuickAdd } from "./todoRepo";
 
 /**
- * Capture in the app: the local model reads a chat message that may be a
- * task, and Nox shows a confirmation. Nothing is created until Bas says Add
- * (pet) or Confirm (Telegram). Text never leaves the PC: only the local
- * Ollama sees it.
+ * Capture in the app: the AI provider (Settings → AI: Gemini, Ollama or off)
+ * reads a chat message that may be a task, and Nox shows a confirmation.
+ * Nothing is created until Bas says Add (pet) or Confirm (Telegram). With
+ * Gemini, only the message plus today's date and time zone are sent, and only
+ * while "Send to cloud" is on for capture. Without a model, or when it fails
+ * or is out of quota, the plain parser decides.
  */
 
 export async function captureEnabled(): Promise<boolean> {
@@ -22,7 +24,8 @@ export async function captureEnabled(): Promise<boolean> {
 /** A proposal for this message, or chat. */
 export async function propose(text: string): Promise<Proposal> {
   if (!(await captureEnabled())) return { intent: "chat" };
-  return extractIntent(text, askJson);
+  const tz = (await getSetting("user_timezone").catch(() => null))?.trim() || undefined;
+  return extractIntent(text, (system, user, schema, ms) => askJson("capture", system, user, schema, ms), new Date(), tz);
 }
 
 /** "Add todo “bayar kos” · tomorrow 07:00?" */
@@ -61,7 +64,7 @@ export async function editInTodos(p: TaskProposal): Promise<void> {
 /** 3-6 suggested steps for a todo, or throws with a plain reason. */
 export async function suggestSteps(title: string, notes: string | null): Promise<string[]> {
   const user = notes?.trim() ? `${title}\n\n${notes.trim().slice(0, 1000)}` : title;
-  const raw = await askJson(STEPS_SYSTEM, user, STEPS_SCHEMA, CAPTURE_TIMEOUT_MS);
+  const raw = await askJson("steps", STEPS_SYSTEM, user, STEPS_SCHEMA, CAPTURE_TIMEOUT_MS);
   const steps = validateSteps(raw);
   if (!steps) throw new Error("unusable");
   return steps;

@@ -2690,3 +2690,270 @@ input.field:focus {
   border-radius: 50%;
   vertical-align: middle;
 }
+
+/* Google Calendar one-time setup: label, hint, a small text area, button. */
+.g-setup {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-3);
+}
+
+.g-setup__field {
+  inline-size: 100%;
+  block-size: auto;
+  padding: var(--sp-3) var(--sp-6);
+  font-family: inherit;
+  resize: vertical;
+}
+
+/* Connect Notion: login block and the shared-database check. */
+.n-login,
+.n-access {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.n-login .g-setup .field {
+  inline-size: 100%;
+}
+
+.n-access .feed {
+  flex-wrap: wrap;
+}
+
+/* ── Now playing (queue 06): Home card and Settings timing ── */
+
+.np-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  margin: 0;
+  padding: var(--sp-3) var(--sp-7);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+.np {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+}
+
+.np__art {
+  flex: none;
+  inline-size: calc(var(--control-lg) + var(--sp-6)); /* 56px */
+  block-size: calc(var(--control-lg) + var(--sp-6));
+  border-radius: var(--r-small);
+  box-shadow: var(--shadow-pixel);
+  object-fit: cover;
+  background: var(--surface-2);
+}
+
+.np__art--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  font-size: var(--fs-2xl);
+}
+
+.np__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.np__title {
+  margin: 0;
+  font-family: var(--font-head);
+  font-weight: var(--fw-head);
+  font-size: var(--fs-lg);
+  line-height: var(--lh-tight);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.np__artist {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.np-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  margin-top: var(--sp-3);
+}
+
+.np-progress__time {
+  flex: none;
+  font-family: var(--font-pixel);
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.np-progress__track {
+  flex: 1;
+  block-size: var(--sp-3);
+  border-radius: var(--r-pill);
+  background: var(--line);
+  overflow: hidden;
+}
+
+.np-progress__fill {
+  block-size: 100%;
+  border-radius: var(--r-pill);
+  background: var(--bolt);
+  box-shadow: 0 0 var(--sp-4) var(--bolt-glow);
+}
+
+.np-lyrics {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-7);
+  padding: var(--sp-6) var(--sp-7);
+  border-radius: var(--r-row);
+  background: var(--surface-2);
+  text-align: center;
+}
+
+.np-lyrics__line {
+  margin: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-md);
+  line-height: var(--lh-body);
+  transition: color var(--dur-base) var(--ease-out);
+}
+
+.np-lyrics__line--side {
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+.np-lyrics__line--now {
+  color: var(--accent);
+  font-family: var(--font-head);
+  font-weight: var(--fw-head);
+  font-size: var(--fs-lg);
+}
+
+/* Plain lyrics: the words to scroll through, nothing highlighted. */
+.np-lyrics--plain {
+  display: block;
+  max-block-size: calc(var(--fs-md) * var(--lh-body) * 6);
+  overflow-y: auto;
+  text-align: left;
+}
+
+.np-lyrics--plain:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.np-lyrics__quiet {
+  margin: var(--sp-6) 0 0;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+.offset-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-4);
+}
+
+.offset-stepper__value {
+  min-inline-size: calc(var(--sp-16) * 3);
+  text-align: center;
+  font-family: var(--font-pixel);
+  font-size: var(--fs-sm);
+  color: var(--bolt);
+}
+
+.offset-preview {
+  margin: 0 0 var(--sp-4);
+  padding: var(--sp-5) var(--sp-7);
+  border-radius: var(--r-row);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+}
+
+.offset-preview--idle {
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+/* ── Settings → AI (queue 07) ── */
+
+.ai-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-5);
+  margin: var(--sp-2) 0 var(--sp-4);
+  padding: var(--sp-5) var(--sp-7);
+  border: 2px solid var(--line-strong);
+  border-radius: var(--r-small);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.ai-note > .ti {
+  flex: none;
+  color: var(--warn-text);
+  font-size: var(--fs-lg);
+}
+
+.ai-note p {
+  margin: 0;
+}
+
+.ai-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-4);
+}
+
+.ai-result {
+  margin: 0 0 var(--sp-4);
+  color: var(--accent);
+  font-size: var(--fs-sm);
+}
+
+.ai-subhead {
+  margin: var(--sp-8) 0 var(--sp-2);
+  color: var(--text-dim);
+  font-family: var(--font-pixel);
+  font-size: var(--fs-sm);
+  letter-spacing: var(--tracking-tag);
+}
+
+.ai-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-4);
+  margin: var(--sp-6) 0 0;
+}
+
+.ai-result__line {
+  display: block;
+}

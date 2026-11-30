@@ -20,7 +20,15 @@ import { isTestDb, sqlDb } from "./todoRepo";
 export const DAYS_BACK = 1;
 export const DAYS_AHEAD = 30;
 
-export type GoogleStatus = { hasClient: boolean; connected: boolean };
+export type GoogleStatus = {
+  /** The one-time setup (Nox's OAuth client) is done. */
+  hasClient: boolean;
+  connected: boolean;
+  /** The last login ended (expired or revoked): "log in again". */
+  needsLogin: boolean;
+  /** The connected account's email, when known. */
+  account: string | null;
+};
 export type GCalendar = { id: string; name: string; color: string | null; primary: boolean; canWrite: boolean };
 export type GEvent = {
   googleId: string;
@@ -166,7 +174,14 @@ export async function syncGoogle(now = new Date()): Promise<{ connected: boolean
   } catch {
     return { connected: false, error: null };
   }
-  if (!status.connected) return { connected: false, error: null };
+  if (!status.connected) {
+    // The login ended: keep the events, but mark them as maybe out of date.
+    if (status.needsLogin) {
+      await db.execute("UPDATE calendar_sources SET last_error = ? WHERE enabled = 1", [JSON.stringify({ kind: "unauthorized" })]);
+      announce();
+    }
+    return { connected: false, error: null };
+  }
 
   let error: ApiError | null = null;
   try {
@@ -217,9 +232,13 @@ export async function createGoogleEvent(event: NewEvent): Promise<GEvent> {
 
 // ── Connection (Integrations) ──
 
-/** Store the OAuth client in Credential Manager (write-only). */
-export function saveGoogleClient(clientId: string, clientSecret: string): Promise<void> {
-  return invoke("google_set_client", { clientId, clientSecret });
+/**
+ * The one-time setup: the client file from Google Cloud (or its client ID).
+ * Goes to Credential Manager through Rust; never shown again. Not a login
+ * token: logging in is the Login with Google button.
+ */
+export function saveGoogleClient(setup: string): Promise<void> {
+  return invoke("google_set_client", { setup });
 }
 
 /** Opens the browser; resolves after Google redirected back (or fails). */

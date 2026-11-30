@@ -55,7 +55,7 @@ function fakeGoogle(opts: { connected?: boolean; calendars?: GCalendar[]; sync?:
   const created: NewEvent[] = [];
   const api: GoogleApi = {
     async status() {
-      return { hasClient: true, connected: opts.connected ?? true };
+      return { hasClient: true, connected: opts.connected ?? true, needsLogin: false, account: "me@gmail.com" };
     },
     async calendars() {
       calls.push("calendars");
@@ -154,6 +154,27 @@ describe("Google sync", () => {
     await clearGoogle();
     expect(await getSources()).toEqual([]);
     expect((await getEvents("2026-11-04", "2026-11-04")).map((e) => e.title)).toEqual(["Kampus 8"]);
+  });
+
+  it("after the login ended (expired or revoked): keeps the events, marks them stale, calls nothing", async () => {
+    fakeGoogle({ sync: [{ full: true, events: [gev("a", "A", at(4, 13), at(4, 14))], nextSyncToken: "s1" }] });
+    await syncGoogle(NOW);
+    calls = [];
+    useGoogleApi({
+      status: async () => ({ hasClient: true, connected: false, needsLogin: true, account: "me@gmail.com" }),
+      calendars: async () => {
+        throw new Error("not called");
+      },
+      syncEvents: async () => {
+        throw new Error("not called");
+      },
+      createEvent: async () => {
+        throw new Error("not called");
+      },
+    });
+    expect(await syncGoogle(NOW)).toEqual({ connected: false, error: null });
+    expect((await getEvents("2026-11-04", "2026-11-04")).map((e) => e.title)).toEqual(["A"]);
+    expect(await calendarStale()).toBe(true);
   });
 
   it("asks Google for yesterday to +30 days", () => {

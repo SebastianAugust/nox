@@ -25,6 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+use tauri::{AppHandle, Emitter};
+
+use crate::db;
 use crate::http::{self, ApiError};
 use crate::secrets;
 
@@ -53,15 +56,80 @@ fn live() -> Endpoints {
     Endpoints { token: TOKEN_URL.into(), revoke: REVOKE_URL.into(), api: API_URL.into() }
 }
 
+/// Nox's own OAuth client (set up once). Not a user token: it identifies
+/// the app to Google. The secret is optional (Google calls desktop apps
+/// public clients); when the downloaded client file has one, it is sent.
 struct Client {
     id: String,
-    secret: String,
+    secret: Option<String>,
 }
 
 fn client() -> Result<Client, ApiError> {
     let id = secrets::get(secrets::GOOGLE_CLIENT_ID).ok_or(ApiError::NoToken)?;
-    let secret = secrets::get(secrets::GOOGLE_CLIENT_SECRET).ok_or(ApiError::NoToken)?;
-    Ok(Client { id, secret })
+    Ok(Client { id, secret: secrets::get(secrets::GOOGLE_CLIENT_SECRET) })
+}
+
+impl Client {
+    /// client_id (+ client_secret when there is one) for the token endpoint.
+    fn form<'a>(&'a self, rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut f = vec![("client_id", self.id.as_str())];
+        if let Some(s) = &self.secret {
+            f.push(("client_secret", s.as_str()));
+        }
+        f.extend_from_slice(rest);
+        f
+    }
+}
+
+/// The one-time setup field: the client file Google offers for download
+/// (`{"installed": {"client_id": …, "client_secret": …}}`) or a bare client
+/// ID. A "web" client is refused: its redirect rules do not fit a desktop
+/// app's loopback login.
+fn parse_client_setup(raw: &str) -> Result<(String, Option<String>), ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 4096 {
+        return Err(ApiError::Invalid);
+    }
+    let (id, secret) = if raw.starts_with('{') {
+        let v: Value = serde_json::from_str(raw).map_err(|_| ApiError::Invalid)?;
+        let c = &v["installed"];
+        let id = c["client_id"].as_str().ok_or(ApiError::Invalid)?.trim().to_string();
+        let secret = c["client_secret"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        (id, secret)
+    } else {
+        (raw.to_string(), None)
+    };
+    if !plain(&id, 200) || !id.ends_with(".apps.googleusercontent.com") || secret.as_ref().is_some_and(|s| !plain(s, 200)) {
+        return Err(ApiError::Invalid);
+    }
+    Ok((id, secret))
+}
+
+// Login state for the UI, in settings (not secrets): "ok" after a login,
+// "expired" when Google refused the refresh token (expired or revoked).
+const STATE_KEY: &str = "google_auth_state";
+/// The connected account (the primary calendar's id is its email address).
+const ACCOUNT_KEY: &str = "google_account";
+
+async fn set_state(app: &AppHandle, state: &str, account: Option<&str>) {
+    db::write_setting_async(app, STATE_KEY, state).await;
+    if let Some(a) = account {
+        db::write_setting_async(app, ACCOUNT_KEY, a).await;
+    }
+    let _ = app.emit("calendar:status", ());
+}
+
+/// Google refused the refresh token: it is useless now. Delete it and say
+/// "log in again".
+async fn expire(app: &AppHandle) {
+    forget_access().await;
+    let _ = secrets::forget(secrets::GOOGLE_REFRESH_TOKEN);
+    set_state(app, "expired", None).await;
+}
+
+/// The UI's "log in again" case: no usable token, and the last one ended.
+fn needs_login(connected: bool, state: Option<&str>) -> bool {
+    !connected && state == Some("expired")
 }
 
 static ACCESS: Mutex<Option<(String, Instant)>> = Mutex::const_new(None);
@@ -73,7 +141,7 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn random_b64(n: usize) -> Result<String, ApiError> {
+pub(crate) fn random_b64(n: usize) -> Result<String, ApiError> {
     let mut bytes = vec![0u8; n];
     getrandom::fill(&mut bytes).map_err(|_| ApiError::Invalid)?;
     Ok(b64(&bytes))
@@ -109,8 +177,8 @@ fn auth_url(client_id: &str, redirect: &str, challenge: &str, state: &str) -> Re
     .map_err(|_| ApiError::Invalid)
 }
 
-/// Equal-time comparison for the state value.
-fn same(a: &str, b: &str) -> bool {
+/// Equal-time comparison for the state value (also used by `notion_auth`).
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -231,32 +299,20 @@ fn tokens_of(v: &Value) -> Result<Tokens, ApiError> {
 }
 
 async fn exchange(ep: &Endpoints, c: &Client, code: &str, verifier: &str, redirect: &str) -> Result<Tokens, ApiError> {
-    let v = post_form(
-        &ep.token,
-        &[
-            ("client_id", &c.id),
-            ("client_secret", &c.secret),
-            ("code", code),
-            ("code_verifier", verifier),
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", redirect),
-        ],
-    )
-    .await?;
+    let form = c.form(&[("code", code), ("code_verifier", verifier), ("grant_type", "authorization_code"), ("redirect_uri", redirect)]);
+    let v = post_form(&ep.token, &form).await?;
     tokens_of(&v)
 }
 
 async fn refresh(ep: &Endpoints, c: &Client, refresh_token: &str) -> Result<Tokens, ApiError> {
-    let v = post_form(
-        &ep.token,
-        &[("client_id", &c.id), ("client_secret", &c.secret), ("grant_type", "refresh_token"), ("refresh_token", refresh_token)],
-    )
-    .await?;
+    let form = c.form(&[("grant_type", "refresh_token"), ("refresh_token", refresh_token)]);
+    let v = post_form(&ep.token, &form).await?;
     tokens_of(&v)
 }
 
-/// The access token, refreshed when it is (nearly) expired.
-async fn access_token(ep: &Endpoints) -> Result<String, ApiError> {
+/// The access token, refreshed when it is (nearly) expired. A refused
+/// refresh token (expired, revoked) ends the login: see `expire`.
+async fn access_token(ep: &Endpoints, app: &AppHandle) -> Result<String, ApiError> {
     let mut cache = ACCESS.lock().await;
     if let Some((token, until)) = cache.as_ref() {
         if Instant::now() + EARLY < *until {
@@ -264,7 +320,14 @@ async fn access_token(ep: &Endpoints) -> Result<String, ApiError> {
         }
     }
     let rt = secrets::get(secrets::GOOGLE_REFRESH_TOKEN).ok_or(ApiError::NoToken)?;
-    let t = refresh(ep, &client()?, &rt).await?;
+    let t = match refresh(ep, &client()?, &rt).await {
+        Err(ApiError::Unauthorized) => {
+            drop(cache);
+            expire(app).await;
+            return Err(ApiError::Unauthorized);
+        }
+        r => r?,
+    };
     if let Some(new_rt) = &t.refresh {
         // Google may rotate it; keep the newest.
         let _ = secrets::store(secrets::GOOGLE_REFRESH_TOKEN, new_rt);
@@ -520,20 +583,27 @@ fn check_calendar_id(id: &str) -> Result<(), ApiError> {
 
 /// Run `f` with an access token; on 401 drop the cached token, refresh, and
 /// try once more.
-async fn with_token<T, F, Fut>(f: F) -> Result<T, ApiError>
+async fn with_token<T, F, Fut>(app: &AppHandle, f: F) -> Result<T, ApiError>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ApiError>>,
 {
     let ep = live();
-    let token = access_token(&ep).await?;
+    let token = access_token(&ep, app).await?;
     match f(token).await {
         Err(ApiError::Unauthorized) => {
             forget_access().await;
-            f(access_token(&ep).await?).await
+            f(access_token(&ep, app).await?).await
         }
         r => r,
     }
+}
+
+/// The account behind the token: the primary calendar's id is its email
+/// address (no extra scope needed). None when it does not look like one.
+async fn primary_account(ep: &Endpoints, token: &str) -> Result<Option<String>, ApiError> {
+    let v = send(token, reqwest::Method::GET, api_url(ep, &["calendars", "primary"], &[])?, None).await?;
+    Ok(v["id"].as_str().filter(|id| id.contains('@') && id.len() <= 254).map(str::to_string))
 }
 
 // ── Commands ──
@@ -541,16 +611,26 @@ where
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleStatus {
+    /// The one-time setup (Nox's OAuth client) is done.
     has_client: bool,
     connected: bool,
+    /// The last login ended (expired or revoked): show "log in again".
+    needs_login: bool,
+    /// The connected Google account's email, when known.
+    account: Option<String>,
 }
 
-/// Saved or not, never the values.
+/// What the Integrations page shows. Never a secret value.
 #[tauri::command]
-pub fn google_status() -> GoogleStatus {
+pub async fn google_status(app: AppHandle) -> GoogleStatus {
+    let connected = secrets::get(secrets::GOOGLE_REFRESH_TOKEN).is_some();
+    let state = db::read_setting_async(&app, STATE_KEY).await;
+    let account = db::read_setting_async(&app, ACCOUNT_KEY).await.filter(|a| !a.is_empty());
     GoogleStatus {
-        has_client: secrets::get(secrets::GOOGLE_CLIENT_ID).is_some() && secrets::get(secrets::GOOGLE_CLIENT_SECRET).is_some(),
-        connected: secrets::get(secrets::GOOGLE_REFRESH_TOKEN).is_some(),
+        has_client: secrets::get(secrets::GOOGLE_CLIENT_ID).is_some(),
+        connected,
+        needs_login: needs_login(connected, state.as_deref()),
+        account,
     }
 }
 
@@ -558,21 +638,22 @@ fn plain(v: &str, max: usize) -> bool {
     !v.is_empty() && v.len() <= max && v.chars().all(|c| c.is_ascii_graphic())
 }
 
-/// Store the OAuth client (write-only).
+/// The one-time setup: the client file from Google Cloud (or a client ID).
+/// Write-only; never returned.
 #[tauri::command]
-pub fn google_set_client(client_id: String, client_secret: String) -> Result<(), ApiError> {
-    let (id, secret) = (client_id.trim(), client_secret.trim());
-    if !plain(id, 200) || !id.ends_with(".apps.googleusercontent.com") || !plain(secret, 200) {
-        return Err(ApiError::Invalid);
+pub fn google_set_client(setup: String) -> Result<(), ApiError> {
+    let (id, secret) = parse_client_setup(&setup)?;
+    secrets::store(secrets::GOOGLE_CLIENT_ID, &id).map_err(|_| ApiError::Invalid)?;
+    match secret {
+        Some(s) => secrets::store(secrets::GOOGLE_CLIENT_SECRET, &s).map_err(|_| ApiError::Invalid),
+        None => secrets::forget(secrets::GOOGLE_CLIENT_SECRET).map_err(|_| ApiError::Invalid),
     }
-    secrets::store(secrets::GOOGLE_CLIENT_ID, id).map_err(|_| ApiError::Invalid)?;
-    secrets::store(secrets::GOOGLE_CLIENT_SECRET, secret).map_err(|_| ApiError::Invalid)
 }
 
-/// Forget the OAuth client (the token, if any, is disconnected first).
+/// Undo the setup (logging out first).
 #[tauri::command]
-pub async fn google_clear_client() -> Result<(), ApiError> {
-    google_disconnect().await?;
+pub async fn google_clear_client(app: AppHandle) -> Result<(), ApiError> {
+    google_disconnect(app).await?;
     secrets::forget(secrets::GOOGLE_CLIENT_ID).map_err(|_| ApiError::Invalid)?;
     secrets::forget(secrets::GOOGLE_CLIENT_SECRET).map_err(|_| ApiError::Invalid)
 }
@@ -586,13 +667,20 @@ pub struct Connected {
 
 /// Open the browser, wait for the redirect, store the refresh token.
 #[tauri::command]
-pub async fn google_connect() -> Result<Connected, ApiError> {
+pub async fn google_connect(app: AppHandle) -> Result<Connected, ApiError> {
     if LOGIN_RUNNING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::Invalid);
     }
     let r = connect_inner().await;
     LOGIN_RUNNING.store(false, Ordering::SeqCst);
-    r
+    let connected = r?;
+    // Show who is connected; a failure here does not undo the login.
+    let account = match ACCESS.lock().await.as_ref().map(|(t, _)| t.clone()) {
+        Some(token) => primary_account(&live(), &token).await.ok().flatten(),
+        None => None,
+    };
+    set_state(&app, "ok", Some(account.as_deref().unwrap_or(""))).await;
+    Ok(connected)
 }
 
 async fn connect_inner() -> Result<Connected, ApiError> {
@@ -640,23 +728,31 @@ pub struct Disconnected {
 
 /// Revoke the token with Google, then delete it here.
 #[tauri::command]
-pub async fn google_disconnect() -> Result<Disconnected, ApiError> {
+pub async fn google_disconnect(app: AppHandle) -> Result<Disconnected, ApiError> {
     let mut revoked = false;
     if let Some(rt) = secrets::get(secrets::GOOGLE_REFRESH_TOKEN) {
         revoked = revoke(&live(), &rt).await.is_ok();
     }
     forget_access().await;
     secrets::forget(secrets::GOOGLE_REFRESH_TOKEN).map_err(|_| ApiError::Invalid)?;
+    // Logged out on purpose: not "log in again", just logged out.
+    set_state(&app, "", Some("")).await;
     Ok(Disconnected { revoked })
 }
 
 #[tauri::command]
-pub async fn google_calendars() -> Result<Vec<GCalendar>, ApiError> {
-    with_token(|t| async move { list_calendars(&live(), &t).await }).await
+pub async fn google_calendars(app: AppHandle) -> Result<Vec<GCalendar>, ApiError> {
+    with_token(&app, |t| async move { list_calendars(&live(), &t).await }).await
 }
 
 #[tauri::command]
-pub async fn google_sync_events(calendar_id: String, sync_token: Option<String>, time_min: String, time_max: String) -> Result<SyncResult, ApiError> {
+pub async fn google_sync_events(
+    app: AppHandle,
+    calendar_id: String,
+    sync_token: Option<String>,
+    time_min: String,
+    time_max: String,
+) -> Result<SyncResult, ApiError> {
     check_calendar_id(&calendar_id)?;
     for t in [&time_min, &time_max] {
         chrono::DateTime::parse_from_rfc3339(t).map_err(|_| ApiError::Invalid)?;
@@ -664,7 +760,7 @@ pub async fn google_sync_events(calendar_id: String, sync_token: Option<String>,
     if sync_token.as_ref().is_some_and(|s| !plain(s, 1024)) {
         return Err(ApiError::Invalid);
     }
-    with_token(|t| {
+    with_token(&app, |t| {
         let (cal, st, min, max) = (calendar_id.clone(), sync_token.clone(), time_min.clone(), time_max.clone());
         async move { sync_events(&live(), &t, &cal, st.as_deref(), &min, &max).await }
     })
@@ -673,14 +769,14 @@ pub async fn google_sync_events(calendar_id: String, sync_token: Option<String>,
 
 /// Create an event (after Bas confirmed it in Nox). Nothing else is written.
 #[tauri::command]
-pub async fn google_create_event(calendar_id: String, event: NewEvent) -> Result<GEvent, ApiError> {
+pub async fn google_create_event(app: AppHandle, calendar_id: String, event: NewEvent) -> Result<GEvent, ApiError> {
     check_calendar_id(&calendar_id)?;
     check_new(&event)?;
     let event = NewEvent { title: event.title.trim().to_string(), ..event };
     // Not retried on 401 after a send: only the token fetch can be retried
     // safely, so a create is never sent twice.
     let ep = live();
-    let token = access_token(&ep).await?;
+    let token = access_token(&ep, &app).await?;
     create_event(&ep, &token, &calendar_id, &event).await
 }
 
@@ -766,7 +862,7 @@ mod tests {
     }
 
     fn client() -> Client {
-        Client { id: "id.apps.googleusercontent.com".into(), secret: "s3cret".into() }
+        Client { id: "id.apps.googleusercontent.com".into(), secret: Some("s3cret".into()) }
     }
 
     #[test]
@@ -1005,8 +1101,46 @@ mod tests {
     }
 
     #[test]
-    fn client_ids_are_checked() {
-        assert_eq!(google_set_client("not-a-client".into(), "x".into()), Err(ApiError::Invalid));
-        assert_eq!(google_set_client("1.apps.googleusercontent.com".into(), "has space".into()), Err(ApiError::Invalid));
+    fn the_setup_field_takes_the_downloaded_client_file_or_a_client_id() {
+        let file = r#"{"installed":{"client_id":"123-abc.apps.googleusercontent.com","project_id":"nox","auth_uri":"https://accounts.google.com/o/oauth2/auth","client_secret":"GOCSPX-xyz","redirect_uris":["http://localhost"]}}"#;
+        assert_eq!(parse_client_setup(file), Ok(("123-abc.apps.googleusercontent.com".into(), Some("GOCSPX-xyz".into()))));
+        assert_eq!(parse_client_setup("  123-abc.apps.googleusercontent.com "), Ok(("123-abc.apps.googleusercontent.com".into(), None)));
+        // A web client, a broken file, something else: refused.
+        assert_eq!(parse_client_setup(r#"{"web":{"client_id":"1.apps.googleusercontent.com"}}"#), Err(ApiError::Invalid));
+        assert_eq!(parse_client_setup(r#"{"installed":"#), Err(ApiError::Invalid));
+        assert_eq!(parse_client_setup("not-a-client"), Err(ApiError::Invalid));
+        assert_eq!(parse_client_setup(r#"{"installed":{"client_id":"1.apps.googleusercontent.com","client_secret":"has space"}}"#), Err(ApiError::Invalid));
+        assert_eq!(parse_client_setup(""), Err(ApiError::Invalid));
+        assert_eq!(google_set_client("ya29.a-user-token".into()), Err(ApiError::Invalid));
+    }
+
+    #[test]
+    fn sends_the_client_secret_only_when_there_is_one() {
+        let (base, log) = mock(vec![("POST /token", 200, json!({ "access_token": "a" }).to_string())]);
+        let no_secret = Client { id: "id.apps.googleusercontent.com".into(), secret: None };
+        run(refresh(&ep(&base), &no_secret, "rt")).unwrap();
+        let body = log.lock().unwrap()[0].clone();
+        assert!(body.contains("client_id=id.apps.googleusercontent.com") && !body.contains("client_secret"));
+        let (base, log) = mock(vec![("POST /token", 200, json!({ "access_token": "a" }).to_string())]);
+        run(refresh(&ep(&base), &client(), "rt")).unwrap();
+        assert!(log.lock().unwrap()[0].contains("client_secret=s3cret"));
+    }
+
+    #[test]
+    fn reads_the_account_from_the_primary_calendar() {
+        let (base, log) = mock(vec![("GET /calendar/v3/calendars/primary", 200, json!({ "id": "bas@gmail.com", "summary": "Bas" }).to_string())]);
+        assert_eq!(run(primary_account(&ep(&base), "at")), Ok(Some("bas@gmail.com".into())));
+        assert!(log.lock().unwrap()[0].starts_with("GET /calendar/v3/calendars/primary"));
+        let (base, _) = mock(vec![("GET /calendar/v3/calendars/primary", 200, json!({ "id": "primary" }).to_string())]);
+        assert_eq!(run(primary_account(&ep(&base), "at")), Ok(None));
+    }
+
+    #[test]
+    fn log_in_again_only_after_a_login_ended() {
+        assert!(needs_login(false, Some("expired")));
+        assert!(!needs_login(true, Some("expired")), "logged in again since");
+        assert!(!needs_login(false, Some("")), "logged out on purpose");
+        assert!(!needs_login(false, None), "never logged in");
+        assert!(!needs_login(true, Some("ok")));
     }
 }

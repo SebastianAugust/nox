@@ -6,8 +6,9 @@ import Pet, { type PetState } from "./components/Pet";
 import Bubble from "./components/Bubble";
 import ChatInput from "./components/ChatInput";
 import CheckinPrompt from "./components/CheckinPrompt";
+import NowPlayingStrip from "./components/NowPlayingStrip";
 import { ChunkyButton } from "./components/ui/controls";
-import { chat, HISTORY_LIMIT, type ChatMessage } from "./lib/ollama";
+import { chat, HISTORY_LIMIT, type ChatMessage } from "./lib/ai";
 import { getDb } from "./lib/db";
 import { getRecentMessages, getSetting, saveChatTurn, setSetting } from "./lib/db-helpers";
 import { parseCommand, renderResult } from "./lib/commands";
@@ -42,6 +43,9 @@ import {
 const HEIGHT_OPEN = 410;
 const HEIGHT_CHECKIN = 500;
 const HEIGHT_CLOSED = 350;
+// The now-playing strip (fixed block size in pet.css) plus the column gap;
+// added to the collapsed height while it shows, so the bubble keeps its room.
+const STRIP_HEIGHT = 56;
 const SAVE_POSITION_MS = 500; // debounce after the window stops moving
 const REVERT_MS = 10000; // how long an answer lingers before the bubble resets
 const FLASH_MS = 4000; // how long a one-off expression (excited/happy) holds
@@ -75,6 +79,7 @@ function App() {
   const [petState, setPetState] = useState<PetState>("idle");
   const [chatOpen, setChatOpen] = useState(false);
   const [showCheckin, setShowCheckin] = useState(false);
+  const [stripShown, setStripShown] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   // The bubble text that offers Start focus / Later; actions show only while
   // the bubble still says exactly that.
@@ -142,9 +147,9 @@ function App() {
       ? HEIGHT_OPEN
       : showCheckin
         ? HEIGHT_CHECKIN
-        : HEIGHT_CLOSED;
+        : HEIGHT_CLOSED + (stripShown ? STRIP_HEIGHT : 0);
     invoke("resize_window", { height }).catch(console.error);
-  }, [chatOpen, showCheckin]);
+  }, [chatOpen, showCheckin, stripShown]);
 
   const setOpen = (open: boolean) => {
     setChatOpen(open);
@@ -662,6 +667,7 @@ function App() {
       {!chatOpen && showCheckin && (
         <CheckinPrompt onPick={handleCheckin} onDismiss={dismissCheckin} />
       )}
+      <NowPlayingStrip panelOpen={chatOpen || showCheckin} onVisibleChange={setStripShown} />
       <div className={`pet-stage${dragging ? "" : " nox-bob"}`}>
         {halo && <span className="halo" aria-hidden="true" />}
         <Pet state={petState} onClick={toggleChat} onMouseDown={handlePetMouseDown} />

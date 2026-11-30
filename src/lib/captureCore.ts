@@ -10,6 +10,7 @@
  * the caller shows a confirmation first.
  */
 
+import { captureContext } from "./aiCore";
 import { parseQuickAdd, type Priority, type QuickAdd } from "./todoParse";
 import type { EventDraft } from "./eventParse";
 
@@ -333,13 +334,15 @@ export const CAPTURE_TIMEOUT_MS = 20_000;
 
 /**
  * The whole pipeline: gate → model → validate → resolve, with the fallbacks.
- * `ask` is the model call (Ollama in the app, a mock in tests).
+ * `ask` is the model call (the AI provider in the app, a mock in tests).
  */
-export async function extractIntent(text: string, ask: ModelCall, now = new Date()): Promise<Proposal> {
+export async function extractIntent(text: string, ask: ModelCall, now = new Date(), timeZone?: string): Promise<Proposal> {
   if (!mayBeTask(text)) return { intent: "chat" };
   let raw: unknown;
   try {
-    raw = await ask(EXTRACTION_SYSTEM, text, EXTRACTION_SCHEMA, CAPTURE_TIMEOUT_MS);
+    // Today's date and zone go along (context only); dates are still
+    // resolved by todoParse from the user's own words.
+    raw = await ask(`${EXTRACTION_SYSTEM}\n${captureContext(now, timeZone)}`, text, EXTRACTION_SCHEMA, CAPTURE_TIMEOUT_MS);
   } catch {
     return fallbackProposal(text, now);
   }

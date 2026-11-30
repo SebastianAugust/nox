@@ -39,8 +39,11 @@ Read section 6 before deciding whether to leave the app in Testing.
 
 1. Go to **Clients** (or **Credentials → Create credentials → OAuth client ID**).
 2. Application type: **Desktop app**. Name: `Nox`. Create.
-3. Copy the **Client ID** (it ends with `.apps.googleusercontent.com`) and the **Client
-   secret**.
+3. Download the client's JSON file (Google offers **Download JSON** for the new client; it
+   is a small file with `"installed"` and your client ID inside). If you cannot find it,
+   copy the **Client ID** (it ends with `.apps.googleusercontent.com`) instead.
+
+This client is Nox's own app identity, not a password or a login token. You set it up once.
 
 Nox receives Google's answer on a loopback address (`http://127.0.0.1:<random free port>`).
 Google's guide for installed apps recommends this for Windows desktop apps
@@ -48,21 +51,34 @@ Google's guide for installed apps recommends this for Windows desktop apps
 address"). If Google ever rejects the redirect when you connect, that page is the place to
 check.
 
-## 5. Connect Nox
+## 5. Log in from Nox
 
-1. In Nox: **Integrations → Google Calendar**. Paste the Client ID and Client secret and click
-   **Save client**. They go to Windows Credential Manager and are never shown again.
-2. Click **Connect**. Your browser opens Google's sign-in.
+1. In Nox: **Integrations → Google Calendar**. Under **One-time setup**, paste the contents of
+   the JSON file (open it in Notepad, copy everything) or the client ID, then **Save setup**.
+   It goes to Windows Credential Manager and is never shown again. Nox then shows only
+   **Login with Google**.
+2. Click **Login with Google**. Your browser opens Google's sign-in.
    - Pick your account.
    - If Google shows an "unverified app" warning, it is about your own app; continue past it
      (section 6 explains why it appears).
    - Allow **both** calendar permissions.
-3. The browser says "Nox is connected". Back in Nox, your main calendar is on and syncs at once.
-   Turn on other calendars in the list if you want them.
+3. The browser says "Nox is connected". Back in Nox the card shows **Connected as
+   <your address>**, your main calendar is on and syncs at once. Turn on other calendars in the
+   list if you want them.
 
-**Disconnect** revokes Nox's access with Google and deletes the token from Credential Manager.
-**Remove client** also deletes the client id/secret. You can also remove Nox at
-<https://myaccount.google.com/permissions>.
+You never type or paste a token: logging in is always the button.
+
+- **Disconnect** revokes Nox's access with Google and deletes the login from Credential
+  Manager. Log in again with the button at any time.
+- **Login needed again**: when Google ends the login (it expired, for example after 7 days
+  in Testing, or you removed Nox at <https://myaccount.google.com/permissions>), the card
+  says so and shows **Login again**. Your calendar keeps showing its last events, marked as
+  maybe out of date, until then.
+- **Change setup** (only while logged out) forgets the client, for example to use a new one.
+
+If you only pasted a client ID and Google refuses the login, paste the whole JSON file
+instead: it also holds the client secret, which Google may ask for. This was not tried
+against Google from here.
 
 ## 6. Do refresh tokens expire while the app is in "Testing"?
 
@@ -80,8 +96,8 @@ check.
   Source: <https://support.google.com/cloud/answer/15549945>.
 
 In practice: in Testing, Nox stops syncing about a week after you connect. The Integrations
-page then shows "Google Calendar needs to be connected again", and Connect fixes it for
-another 7 days.
+card then says **Login needed again**, and **Login again** fixes it for another 7
+days.
 
 ### Avoiding it for a personal app
 

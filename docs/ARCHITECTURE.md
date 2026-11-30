@@ -35,6 +35,7 @@ src/
     Pet.tsx                the sprite + eyelid expressions (do not restyle)
     Bubble.tsx, ChatInput.tsx, CheckinPrompt.tsx   pet window parts
     Pomodoro.tsx           usePomodoro (view of the engine), FocusRing, Focus page block
+    NowPlayingStrip.tsx    pet window: song + current lyric line above Nox (off by default)
     ui/                    DialogBox, ChunkyButton, Pill, Tag, Card, StatCard, Toggle, IconButton
     deco/                  NightSky, Lightning, SlitEyes, ClawMarks, Footprint, StreakEgg, Wings, MoonStars
   dashboard/
@@ -44,7 +45,7 @@ src/
     format.ts              due-date wording, rich-text template fill
     pages/                 one file per page (Integrations = Notion, briefing, Telegram, weather)
     todos/                 the Todos page parts: QuickAdd, TodoRow, DetailsPanel, BulkBar, Toasts, format
-    widgets/               TodoItem, AddTodo, WeekFootprints, HabitItem, Reminders, SettingControls, SecretField, Places, ListsManager
+    widgets/               TodoItem, AddTodo, WeekFootprints, HabitItem, Reminders, SettingControls, SecretField, Places, ListsManager, NowPlaying (Home card), MusicSettings
   lib/
     db.ts, db-helpers.ts   all SQL
     i18n.ts                en + id strings, t(), useLanguage()
@@ -60,6 +61,9 @@ src/
     notionSync.ts          read-only sync, upsert, status (pet window)
     nudgeScheduler.ts, briefingScheduler.ts   pet-window schedulers
     weather.ts             Open-Meteo reading for the active place, 30 min cache, wording
+    ai.ts                  AI provider layer: AiProvider (Gemini, Ollama, Claude skeleton), chat / askJson / quickReply
+    aiCore.ts              provider choice per feature, AI error wording, capture's date line (pure, tested)
+    ollama.ts              the Ollama provider: streaming chat, JSON answers, Nox's chat persona prompt
     places.ts              saved places, active place, seeding, Detect now
     todoParse.ts           quick-add parser for todos, also /todo (pure, tested)
     todoLogic.ts           todo views, counts, grouping, sort, search, repeat (pure, tested)
@@ -68,6 +72,9 @@ src/
     telegram.ts            Telegram poll loop and pushes (pet window)
     api.ts                 Rust API error → message; secret_* wrappers
     pomodoroEngine.ts      the timer (pet window only)
+    lrc.ts                 LRC / plain lyrics parsing, line at a position (pure, tested)
+    nowPlayingLogic.ts     now-playing state, position extrapolation, offset, strip rule (pure, tested)
+    nowPlaying.ts          useNowPlaying / usePosition / useLyrics / useMusicSettings hooks
     deliver.ts             one gate for every bubble / toast
     checkin.ts, friction.ts, recap.ts, reminders.ts   schedulers
   styles/
@@ -78,15 +85,20 @@ src/
     dashboard.css          dashboard shell and pages
   index.css                base reset and the sprite's expression keyframes
 src-tauri/
-  migrations/0001_init.sql … 0005_todos.sql
+  migrations/0001_init.sql … 0012_ai_provider.sql
   src/lib.rs               app setup, dashboard show/hide, migrations list, command list
   src/pet.rs               pet placement, resize, click-through
   src/ollama.rs            streaming chat to the local Ollama
   src/http.rs              shared HTTPS client (15 s timeout, User-Agent Nox/x.y), ApiError
   src/secrets.rs           tokens in Windows Credential Manager
-  src/notion.rs            Notion database query (read-only, paginated, rate-limited)
+  src/notion.rs            Notion database query and the narrow writes (paginated, rate-limited)
+  src/notion_auth.rs       Connect Notion (OAuth) and which Notion token a request uses
   src/weather.rs           Open-Meteo geocoding and forecast
   src/telegram.rs          Telegram long poll, pairing allowlist, send
+  src/nowplaying.rs        what Windows says is playing (SMTC), one worker thread, nowplaying:state
+  src/lyrics.rs            LRCLIB lookup (title, artist, duration only) and lyrics_cache
+  src/ai.rs                Gemini calls (key in Credential Manager), daily limit, pacing, error mapping, model list
+  src/token_exchange.rs    where OAuth codes/refresh tokens are exchanged (local today; a server later)
 ```
 
 ## Cross-window events
@@ -105,8 +117,10 @@ src-tauri/
 | `calendar:sync` | dashboard → pet | "Sync now" / a feed was added or enabled |
 | `calendar:status` | pet or dashboard → all | after a calendar sync or a feed change |
 | `notion:outbox` | any window → all | a Notion write was queued or sent |
+| `notion:auth` | Rust or dashboard → all | Notion login connected / disconnected / ended, or its setup changed |
 | `backup:status` | Rust or dashboard → all | after a backup or a backup setting change; status is in settings |
 | `todos:changed` | any window → all | after every write in `todoRepo.ts` (the page, Home, `/todo`, `/done`, Telegram) |
+| `nowplaying:state` | Rust → all | `NowPlaying` (see Now playing below) when the track, status, art or position (beyond 1.5 s of the extrapolation) changes |
 
 `pomodoro:cmd` `start` may carry `minutes` (one session only, `/fokus 5`),
 `context` (the assignment a deadline nudge offered focus for, or a todo's
@@ -127,9 +141,9 @@ with that `pomodoro_sessions.todo_id`).
 | `weather_fetch(latitude, longitude)` | both | current + today's forecast |
 | `calendar_feed_set(feedId, url)`, `calendar_feed_delete(feedId)` | dashboard | stores/removes a feed URL in Credential Manager (`calendar_feed_<id>`); https/webcal only; never returned |
 | `calendar_fetch(feedId, daysBack, daysAhead, timeZone?)` | pet | expanded occurrences in the window; https only, redirects only to https, 15 s, 5 MB cap |
-| `google_status()` | both | `{ hasClient, connected }`, never a value |
-| `google_set_client(clientId, clientSecret)`, `google_clear_client()` | dashboard | stores / forgets the OAuth client in Credential Manager (clear disconnects first) |
-| `google_connect()` | dashboard | browser consent with PKCE on a loopback port; `{ canCreate }` |
+| `google_status()` | both | `{ hasClient, connected, needsLogin, account }`; never a secret |
+| `google_set_client(setup)`, `google_clear_client()` | dashboard | the one-time setup: stores the OAuth client (downloaded client file or client ID) in Credential Manager / forgets it (logs out first) |
+| `google_connect()` | dashboard | "Login with Google": browser consent with PKCE on a loopback port; stores the account email; `{ canCreate }` |
 | `google_disconnect()` | dashboard | revokes with Google, deletes the refresh token; `{ revoked }` |
 | `google_calendars()` | pet (sync) | `{ id, name, color, primary, canWrite }[]` |
 | `google_sync_events(calendarId, syncToken?, timeMin, timeMax)` | pet (sync) | `{ full, events, nextSyncToken }`; a 410 on the token becomes a full list |
@@ -138,11 +152,15 @@ with that `pomodoro_sessions.todo_id`).
 | `telegram_poll(offset)` | pet | `{ nextOffset, messages, paired }`, paired chat only; a message is `{ kind: "text", text }` or `{ kind: "location", latitude, longitude }` |
 | `telegram_send(text)`, `telegram_typing()` | pet | to the paired chat only, split at 4096 |
 | `telegram_pairing_start()` | dashboard | a 6-digit code, valid 10 min, kept in Rust memory |
+| `nowplaying_get()` | both | the last `NowPlaying` state (for late views and `/lagu`) |
+| `lyrics_get(title, artist, durationSec)` | both | `{ kind: synced \| plain \| none \| off, text }`; `off` without any request when `lyrics_enabled` is false |
 
 Errors are `{ kind, status? }` (`noToken`, `unauthorized`, `notFound`,
 `rateLimited`, `offline`, `timeout`, `http`, `badResponse`, `invalid`,
 `writesOff` (Notion writes are off), `readOnly` (403 on a Notion write),
-`notPaired`); `src/lib/api.ts` words them.
+`notPaired`, and for AI `aiOff`, `dailyLimit`, `cooldown { seconds }`,
+`noCredit`, `providerDown`); `src/lib/api.ts` words them (AI errors:
+`aiErrorText` in `src/lib/ai.ts`).
 
 ## Connected Nox (Phase 2)
 
@@ -201,8 +219,8 @@ Errors are `{ kind, status? }` (`noToken`, `unauthorized`, `notFound`,
   no background or continuous location tracking.
 - **Briefing.** At `briefing_time` in `user_timezone`, or on the first tick
   after it if Nox started late. `last_briefing_date` is written before the
-  briefing is built, so it never repeats. Facts come from SQL; Ollama may only
-  write the opener (8 s limit, static fallback). Delivered as kind
+  briefing is built, so it never repeats. Facts come from SQL; the AI provider may only
+  write the opener (8 s limit, static fallback; see AI provider below). Delivered as kind
   `briefing` (held during focus) and pushed to Telegram if enabled.
 - **Deadline nudges.** Every 5 min and after each sync: assignments due
   within 4 days; for each, the most urgent of 3d / 1d / 3h crossed, unless
@@ -212,7 +230,7 @@ Errors are `{ kind, status? }` (`noToken`, `unauthorized`, `notFound`,
 - **Commands.** Anything starting with `/` goes to `parseCommand` (pure) →
   `runCommand` → `renderResult`, in the pet chat and over Telegram alike.
   Only the listed commands exist (`/tugas`, `/todo`, `/done`, `/ingat`,
-  `/fokus`, `/stop`, `/status`, `/cuaca`, `/lokasi [name]`, `/bantu`, plus
+  `/fokus`, `/stop`, `/status`, `/cuaca`, `/lagu`, `/lokasi [name]`, `/bantu`, plus
   pet-only `/clear`, `/dashboard`); none runs programs or reads files.
   `/lokasi` shows the active place; `/lokasi <name>` switches to a saved
   place (case-insensitive, or a unique start of the name) and answers with
@@ -242,7 +260,8 @@ Errors are `{ kind, status? }` (`noToken`, `unauthorized`, `notFound`,
 
 ## Security notes
 
-- Tokens (`notion_token`, `telegram_bot_token`) live only in Windows
+- Tokens (`notion_token`, `telegram_bot_token`, the Gemini API key, and the
+  Notion/Google OAuth credentials and tokens) live only in Windows
   Credential Manager (service `com.lenovo.nox`). No command returns them; the
   UI only learns "saved / not saved". They never go into SQLite, a log, an
   error or an event payload. The dashboard holds a pasted token only until it
@@ -251,7 +270,8 @@ Errors are `{ kind, status? }` (`noToken`, `unauthorized`, `notFound`,
   allows no remote connections.
 - reqwest errors are stripped of their URL (a Telegram URL contains the
   token) and turned into `ApiError` before anything sees them; nothing in
-  `http.rs`, `notion.rs`, `weather.rs` or `telegram.rs` logs.
+  `http.rs`, `notion.rs`, `notion_auth.rs`, `weather.rs` or `telegram.rs` logs
+  (a test fails if `notion.rs` or `notion_auth.rs` gains a print/log call).
 - Notion is never written to. A database id is checked to be 32 hex digits
   before it reaches a request path; a token must be printable ASCII.
 - Telegram answers only the paired private chat; the pairing code is random,
@@ -430,12 +450,34 @@ Manager entries (`google_client_id`, `google_client_secret`,
 `google_refresh_token`) that only `google.rs` can read: the `secret_*`
 commands refuse them and no command returns them. The access token lives in
 memory and is refreshed 60 s before it expires; a 401 drops it and retries
-once (reads only; a create is never re-sent). `invalid_grant` (revoked, or
-the 7-day expiry of an app in Testing) becomes `unauthorized` ("connect
-again"). Disconnect POSTs the refresh token to Google's revoke endpoint
-(best effort), deletes it, and the frontend forgets the Google calendars and
-their events. Granted scopes are checked: without `calendar.events`, events
-cannot be created (`google_can_create` = false, said on Integrations).
+once (reads only; a create is never re-sent). Disconnect POSTs the refresh
+token to Google's revoke endpoint (best effort), deletes it, and the
+frontend forgets the Google calendars and their events. Granted scopes are
+checked: without `calendar.events`, events cannot be created
+(`google_can_create` = false, said on Integrations).
+
+**What Bas sees** (Integrations → Google Calendar): Bas never types or
+pastes a token.
+- Before the first login there is one **one-time setup** field: Nox's OAuth
+  client. `google_set_client(setup)` accepts the client file Google offers
+  for download (`{"installed": {client_id, client_secret}}`) or a bare
+  client ID. A "web" client is refused, and so is anything that is not a
+  `….apps.googleusercontent.com` ID. The secret is optional (Google calls
+  desktop apps public clients) and is sent to the token endpoint only when
+  there is one.
+- After that, the card shows only **Login with Google**.
+- Logged in, it shows **Connected as \<email\>** and Disconnect. The email is
+  the primary calendar's id (`GET calendars/primary`, no extra scope),
+  stored in the `google_account` setting.
+- When Google refuses the refresh token (`invalid_grant` or another 400/401
+  from the token endpoint: expired, as after 7 days in Testing, or revoked),
+  Rust deletes the useless token and sets `google_auth_state` = `expired`.
+  `google_status` then reports `needsLogin`, the card says **Login needed
+  again** with a **Login again** button, and the sync marks the Google
+  calendars stale and keeps their events.
+- A successful login sets the state to `ok`; Disconnect clears it (logged
+  out, not "needs login"). "Change setup" (logged out only) forgets the
+  client.
 
 **Sync** (`src/lib/googleCalendar.ts`, run with the feeds by
 `syncCalendars` in the pet window: start, every 30 min, `calendar:sync`):
@@ -518,9 +560,10 @@ tested) holds the pipeline:
    seminar, …) or a clock time goes to the model; "di / at <place>" counts
    only next to a weekday or a date (so "lagi di kos" stays chat).
    Everything else is plain chat, unslowed.
-2. **Model** (`askJson` in `ollama.ts`, through the existing `ollama_chat`
-   command): temperature 0, `format` = a JSON schema, 20 s timeout, model
-   from `ollama_model`. It returns `{ intent: todo | reminder | event | chat,
+2. **Model** (`askJson("capture", …)` in `ai.ts`, the provider from Settings
+   → AI; see AI provider below): temperature 0, a JSON schema, 20 s
+   timeout. The system prompt carries today's date and time zone
+   (`captureContext`); the user turn is the message alone. It returns `{ intent: todo | reminder | event | chat,
    title, datePhrase?, timePhrase?, endTimePhrase?, location?, priority?,
    list?, course? }`.
 3. **Validation**: exactly that shape, known keys and enums only, length
@@ -528,7 +571,8 @@ tested) holds the pipeline:
 4. **Dates**: the phrases must appear in the user's own words, and are
    resolved by `todoParse` against today. The model never computes a date.
    A reminder without a time becomes a todo.
-5. **Fallback**: on timeout, invalid JSON or Ollama off, text that is plainly
+5. **Fallback**: on timeout, invalid JSON, no provider, a provider error or
+   quota (402/429/daily limit), text that is plainly
    an instruction ("ingetin …", "catat …") goes through the deterministic
    parser; anything else is chat.
 
@@ -619,3 +663,219 @@ Commands: `backup_now(folder?)` → `{ file, size, at, deleted }`;
    backup to `nox.db`. Delete any `nox.db-wal` / `nox.db-shm` next to it.
 4. Start Nox. If the backup is older than the app, pending migrations run on
    it (after a fresh pre-migration backup).
+
+## Connect Notion (queue step 04, Notion login delta)
+
+`src-tauri/src/notion_auth.rs`. OAuth for a **public** Notion integration
+that Bas creates once (`docs/NOTION_SETUP.md`); the manual internal token
+stays as "Advanced" and keeps working on its own.
+
+- **Login:** Authorization Code, random `state` (checked in equal time),
+  system browser (`rundll32`, no shell), redirect
+  `http://localhost:47821/callback`. The port is fixed because Notion matches
+  redirect URIs exactly and does not accept IP-address hosts; the listener
+  binds 127.0.0.1 and, if free, ::1. A taken port fails with `offline`. Notion
+  has no PKCE, so the code is exchanged with HTTP Basic (client id:secret)
+  at `POST /v1/oauth/token` (`Notion-Version: 2026-03-11` on the OAuth
+  endpoints; the data API stays on `2022-06-28`).
+- **Secrets** (Credential Manager, only `notion_auth.rs` touches them, the
+  `secret_*` commands refuse these names): `notion_client_id`,
+  `notion_client_secret`, `notion_oauth_token`, `notion_oauth_refresh`.
+- **Settings** (not secrets): `notion_auth_state` (`ok` / `expired` / empty),
+  `notion_auth_workspace`, `notion_auth_account`. Event `notion:auth` (Rust or
+  dashboard → all) after connect, disconnect, setup change or an ended login;
+  the pet window syncs on it.
+- **Token choice** (`notion_auth::with_token`, used by every `notion_*`
+  command; sync, outbox and writes are unchanged): the OAuth token if saved,
+  else the manual `notion_token`. On a 401/403 with the OAuth token, one
+  refresh (serialized by a mutex, the rotated refresh token is kept) and one
+  retry. Without a refresh token, `GET /v1/users/me` tells a dead token from
+  an access problem. A refused refresh or a dead token deletes the OAuth
+  tokens, sets `notion_auth_state = expired` ("Login needed again") and the
+  request is repeated with the manual token when there is one. Offline during
+  a refresh keeps the login. A 401 means Notion did nothing, so the retry is
+  safe for a create.
+- **Database check:** `notion_list_databases` (`POST /v1/search`, databases
+  only, up to 10 pages) lists what the token can see; `databaseAccess()` in
+  `src/lib/notionAuth.ts` marks the configured assignments/courses database
+  `ok` / `missing` / `unset` and the card explains how to share a missing one.
+  Each listed database can be picked as the assignments or courses database.
+
+| Command | Used by | Returns |
+|---|---|---|
+| `notion_auth_status()` | both | `{ hasClient, connected, needsLogin, workspace, account, manualToken, redirectUri }`; never a secret |
+| `notion_set_client(clientId, clientSecret)`, `notion_clear_client()` | dashboard | stores / forgets the public integration's credentials (clear disconnects first; the manual token stays) |
+| `notion_connect()` | dashboard | browser login, code exchange, tokens stored; `{ workspace }` |
+| `notion_disconnect()` | dashboard | revokes at `POST /v1/oauth/revoke` (best effort), deletes the OAuth tokens; `{ revoked }` |
+| `notion_list_databases()` | dashboard | `{ id, title }[]` the current token can see |
+
+## Now playing and lyrics (queue step 06)
+
+A read-only mini player: what is playing and its lyrics. There are no
+playback controls and nothing is saved about what was played.
+
+**Source** (`src-tauri/src/nowplaying.rs`): Windows' system media sessions
+(`Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager`,
+"SMTC", Windows 10 1809+), through the `windows` crate (0.62, the version
+Tauri already uses). Spotify desktop, browsers and other players report
+there; no login, no Spotify Web API. One worker thread (`nowplaying`, MTA)
+owns every WinRT object:
+
+- It shows the session Windows marks as current (`GetCurrentSession`); with
+  none, the first playing one.
+- It subscribes to `CurrentSessionChanged`, `SessionsChanged` and, on the
+  shown session, `MediaPropertiesChanged`, `PlaybackInfoChanged`,
+  `TimelinePropertiesChanged`. Handlers only wake the thread; it re-reads and
+  emits `nowplaying:state` if `worth_emitting` (track, status, art or a jump of
+  more than 1.5 s against the extrapolated position, i.e. a seek). It also
+  re-reads every second while a session exists (5 s otherwise) for players
+  that miss events, and re-subscribes when the session or its app changes.
+- Status: Playing 4 → playing; Paused 5 and Changing 2 → paused; others →
+  stopped (stopped or no title = `active: false`).
+- Timeline: duration = EndTime − StartTime (none when 0, e.g. a stream);
+  `positionMs` is Position − StartTime as of `positionAt` = LastUpdatedTime in
+  Unix ms (now, when the player leaves it empty or in the future).
+- Album art: the thumbnail is decoded, scaled to at most 112 px
+  (`Graphics.Imaging`, Fant) and re-encoded as JPEG, sent as a data URL
+  (the CSP already allows `img-src data:`). Once per track.
+- `nowplaying_enabled` = false stops reading (handlers removed) and emits
+  the empty state; the worker follows `settings:changed`.
+
+**Position**: the frontend moves the position on between updates
+(`positionNow`: + time since `positionAt` while playing, clamped to the
+duration) every 250 ms in the components that show it (`usePosition`); each
+new state from Rust replaces the base, so seeks and pauses correct it.
+
+**Lyrics** (`src-tauri/src/lyrics.rs`, `lyrics_get`): LRCLIB
+(<https://lrclib.net/docs>), no key. `GET /api/get?track_name&artist_name&duration`
+(whole seconds, 1-3600), and on a 404 or an empty record
+`GET /api/search?track_name&artist_name`, where a result within ±2 s is used
+(synced first), else plain text from the closest one within 15 s, else none.
+Synced lyrics first, then plain, else none; an instrumental is none.
+10 s timeout, the shared client's `User-Agent: Nox/<version>`. Calls are
+serialized (one request at a time, and two windows asking at once make one
+lookup). Results go to `lyrics_cache` (migration 0011): key = SHA-256 of the
+normalised `artist|title|seconds`, `kind` synced/plain/none, `lyrics`,
+`fetched_at`. A hit is never fetched again; "none" is trusted for 7 days.
+Errors (offline, 429, 5xx) are not cached; the window shows "No lyrics
+found" and tries that track again after 10 minutes at the earliest.
+`lrc.ts` parses LRC: several times per line, `[offset:±ms]` (positive =
+earlier), tags skipped, a time with no words is a pause (♪).
+
+**Privacy**: only the title, the artist and the length in seconds are ever
+sent to LRCLIB, and only while `lyrics_enabled` is on (checked in Rust before
+any request and in the frontend before asking). Album, player, position and
+anything else stay on the PC. With lyrics off, `lyrics_get` returns `off`
+without a request. Cached lyrics stay in the local database (hashed key, but
+the lyrics text itself shows which songs were looked up); now-playing state
+is never written anywhere.
+
+**Views**
+- Home: "Now playing" card after Today's schedule: art, title, artist ·
+  album, a progress bar with times, and synced lyrics as previous / current
+  (mint) / next. Plain lyrics are a scrolling box without highlight. Quiet
+  states: "Looking for lyrics…", "No lyrics found". Nothing playing: one line
+  instead of the card. Feature off: nothing.
+- Pet window: `NowPlayingStrip` above the sprite, `nowplaying_in_pet` (off by
+  default). Shown only while a song plays, not during a focus session and not
+  while the chat or a check-in is open. The window grows by `STRIP_HEIGHT`
+  (56 = the strip's 44 px + the 12 px gap) so the dialog box keeps its room;
+  the strip has no `data-hit`, so it never takes a click.
+- Settings → Now playing and lyrics: `nowplaying_enabled` (on),
+  `lyrics_enabled` (on), `nowplaying_in_pet` (off), `lyrics_offset_ms` (0,
+  ±250 ms steps up to ±10 s, "Earlier" / "Later" / "Reset") with a live
+  preview of the current line.
+- `/lagu` (alias `/song`), pet chat and Telegram: title, artist and
+  playing/paused. Never lyrics.
+
+## AI provider (queue step 07)
+
+Every model call goes through one interface, `AiProvider` in
+`src/lib/ai.ts` (`text`, `json` with a schema, `stream` where the provider
+can), so the provider is a setting, not code:
+
+| Provider | Where | Notes |
+|---|---|---|
+| Gemini (default) | Rust `src-tauri/src/ai.rs`: `generateContent`, `streamGenerateContent?alt=sse` | key in Credential Manager (`gemini_api_key`), read only in Rust |
+| Ollama (optional) | `src/lib/ollama.ts` → Rust `ollama_chat` | local; nothing leaves the PC |
+| Claude | skeleton in `ai.ts` | rejects with `aiOff`; not selectable |
+
+Callers: pet chat and Telegram chat (`chat`, feature `chat`), capture
+(`askJson("capture")`), "Suggest steps" (`askJson("steps")`), the briefing
+opener (`quickReply("briefing")`). `pickProvider` (aiCore.ts): Ollama for
+everything when chosen; Gemini only for features whose "Send to cloud"
+switch (`ai_cloud_<feature>`) is on; Off → none. With no provider, or on any
+error, the caller falls back: capture to the plain parser, steps to "no
+suggestions", the briefing to its static opener, chat to a plain message.
+
+**Gemini in Rust** (`ai.rs`). Base
+`https://generativelanguage.googleapis.com/v1beta`, header `x-goog-api-key`.
+The key is never in a URL, error, event, log or the database; a test fails
+if `ai.rs` gains a print/log call, and one checks that a provider echoing the
+key back does not leak it into errors or events. JSON answers use
+`generationConfig.responseMimeType = application/json` +
+`responseJsonSchema`; the frontend still validates every field. Before
+anything is sent, in this order:
+
+1. `ai_provider` is `gemini` and `ai_cloud_<feature>` is not `false`, else
+   `aiOff` (Rust checks this too, not only the frontend);
+2. a key is saved, else `noToken`;
+3. no pause is running and at most 10 calls in the last minute, else
+   `cooldown { seconds }` (or `noCredit` during a 402 pause);
+4. today's row in `ai_usage` (migration 0012, a count only) is below
+   `ai_daily_limit` (default 200, 1-5000), else `dailyLimit`. The count goes
+   up atomically before the request.
+
+Errors: 400 mentioning the API key or FAILED_PRECONDITION, 401, 403 →
+`unauthorized` ("wrong key, or the API is not enabled"); other 400 →
+`http 400`, unless it names the model → `modelUnsupported` (as is any 404);
+402 → `noCredit` and a 30-minute pause (saving a key ends it); 429 → `cooldown`, paused for Retry-After, else
+the body's `retryDelay`, else until midnight Pacific for a daily quota, else
+60 s; 5xx → `providerDown { status }`; 30 s timeout → `timeout`. Nothing is retried
+automatically, so a quota error never turns into a stream of requests, and
+capture uses the plain parser meanwhile.
+
+**What is sent** (also written next to each switch in Settings → AI):
+
+- chat: the persona prompt with the user's name and the current date/time
+  (no location for a cloud provider), the last 6 turns and the new message;
+- capture: the message plus one line with today's date, weekday and time zone;
+- steps: the todo's title and notes;
+- briefing: the opener request with the name.
+
+Never tokens, secrets, raw database rows, or Notion / Google data. The model
+never computes dates (todoParse does), and nothing it proposes is saved
+without a confirmation (pending actions).
+
+**Settings → AI** (`widgets/AiSettings.tsx`): provider (Gemini / Ollama /
+Off). With Gemini: the free-tier note, the write-only key field
+(`ai_set_key` / `ai_clear_key`), the model dropdown from `ai_models`
+(models.list; by default only the allow-list `is_stable_model`:
+`gemini-<n>[.<n>]-flash`, `-flash-lite` or `-pro`, optionally `-NNN`; "Show
+all models" (`ai_show_all_models`, off) adds other text models; image, tts,
+audio, music, embedding, robotics, research, video, live and transcribe
+are never listed. A saved model that is no longer listed or visible is
+replaced by `chooseModel` (3.5 Flash-Lite, 2.5 Flash-Lite, newest stable
+flash) and Settings says so), Test connection (`ai_test`: which model answered and how fast),
+today's calls and the daily limit, a pause notice, the four "Send to cloud"
+switches, and links to AI Studio's usage, billing and API key pages
+(`ai_open_page`, fixed URLs only). Default model `gemini-3.5-flash-lite`
+(stable, free tier), never a `-latest` alias. The Ollama model name stays
+under General.
+
+| Command | Returns |
+|---|---|
+| `ai_generate(request)` | the answer text (JSON text with a schema) |
+| `ai_stream(requestId, request, onEvent)`, `ai_cancel(requestId)` | events `text` / `error` / `end` |
+| `ai_status()` | `{ hasKey, model, callsToday, dailyLimit, pausedSecs, paused }`, never the key |
+| `ai_set_key(key)`, `ai_clear_key()` | nothing; the key is never returned |
+| `ai_models()` | `{ id, displayName }[]`, text models only; not counted as a call |
+| `ai_test(model?)` | `{ model, ms }`; counted as a call |
+| `ai_open_page(page)` | opens `usage`, `billing` or `keys` in AI Studio |
+
+**Token exchange** (`src-tauri/src/token_exchange.rs`): the one place that
+decides where an OAuth code or refresh token is exchanged. Today
+`Exchange::Local` for Notion (Nox posts to Notion with the saved client
+secret); `notion_auth.rs` calls `notion_post` instead of posting itself. A
+published Nox would add a server variant there, so no client secret ships
+with the app. The server is not built.

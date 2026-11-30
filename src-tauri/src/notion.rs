@@ -30,6 +30,7 @@ use tokio::sync::Mutex;
 
 use crate::db;
 use crate::http::{self, ApiError};
+use crate::notion_auth;
 use crate::secrets;
 
 const API: &str = "https://api.notion.com/v1";
@@ -147,10 +148,13 @@ async fn query_all(base: &str, token: &str, id: &str) -> Result<Vec<NotionRow>, 
 
 /// Every row of a Notion database (read-only).
 #[tauri::command]
-pub async fn notion_query_database(database_id: String) -> Result<Vec<NotionRow>, ApiError> {
+pub async fn notion_query_database(app: AppHandle, database_id: String) -> Result<Vec<NotionRow>, ApiError> {
     let id = clean_id(&database_id)?;
-    let token = secrets::get(secrets::NOTION_TOKEN).ok_or(ApiError::NoToken)?;
-    query_all(API, &token, &id).await
+    notion_auth::with_token(&app, |token| {
+        let id = id.clone();
+        async move { query_all(API, &token, &id).await }
+    })
+    .await
 }
 
 // ── Write ──
@@ -190,11 +194,17 @@ async fn write_props(app: &AppHandle) -> Result<WriteProps, ApiError> {
     }
 }
 
-async fn writes_enabled(app: &AppHandle) -> Result<String, ApiError> {
+/// The token itself is picked per request by `notion_auth::with_token` (the
+/// OAuth login, else the manual token). A 401 means Notion did nothing, so
+/// a retry with a refreshed token is safe for a create too.
+async fn writes_enabled(app: &AppHandle) -> Result<(), ApiError> {
     if db::read_setting_async(app, "notion_write_enabled").await.as_deref() != Some("true") {
         return Err(ApiError::WritesOff);
     }
-    secrets::get(secrets::NOTION_TOKEN).ok_or(ApiError::NoToken)
+    if secrets::get(secrets::NOTION_OAUTH_TOKEN).is_none() && secrets::get(secrets::NOTION_TOKEN).is_none() {
+        return Err(ApiError::NoToken);
+    }
+    Ok(())
 }
 
 /// "2026-11-06" or "2026-11-06T18:30:00+07:00": a Notion date start.
@@ -385,9 +395,13 @@ fn check_synced(synced_at: Option<&str>) -> Result<(), ApiError> {
 pub async fn notion_set_done(app: AppHandle, page_id: String, done: bool, synced_at: Option<String>) -> Result<UpdateResult, ApiError> {
     let id = clean_id(&page_id)?;
     check_synced(synced_at.as_deref())?;
-    let token = writes_enabled(&app).await?;
+    writes_enabled(&app).await?;
     let props = write_props(&app).await?;
-    set_done_inner(API, &token, &id, &props.done, done, synced_at.as_deref()).await
+    notion_auth::with_token(&app, |token| {
+        let (id, prop, synced) = (id.clone(), props.done.clone(), synced_at.clone());
+        async move { set_done_inner(API, &token, &id, &prop, done, synced.as_deref()).await }
+    })
+    .await
 }
 
 /// Change the title and/or date of an assignment page; nothing else. Same
@@ -412,9 +426,14 @@ pub async fn notion_update_assignment(
         return Err(ApiError::Invalid);
     }
     check_synced(synced_at.as_deref())?;
-    let token = writes_enabled(&app).await?;
+    writes_enabled(&app).await?;
     let props = write_props(&app).await?;
-    update_inner(API, &token, &id, &props, name, date_iso.as_deref(), synced_at.as_deref()).await
+    let name = name.map(str::to_string);
+    notion_auth::with_token(&app, |token| {
+        let (id, props, name, date, synced) = (id.clone(), props.clone(), name.clone(), date_iso.clone(), synced_at.clone());
+        async move { update_inner(API, &token, &id, &props, name.as_deref(), date.as_deref(), synced.as_deref()).await }
+    })
+    .await
 }
 
 /// Create an assignment page: title, optional date, optional course (a
@@ -440,15 +459,17 @@ pub async fn notion_create_assignment(
     if existing_since.as_deref().is_some_and(|d| !valid_date(d)) {
         return Err(ApiError::Invalid);
     }
-    let token = writes_enabled(&app).await?;
+    writes_enabled(&app).await?;
     let props = write_props(&app).await?;
-    create_inner(
-        API,
-        &token,
-        &db_id,
-        &props,
-        NewPage { name, date: date_iso.as_deref(), course_id: course.as_deref(), existing_since: existing_since.as_deref() },
-    )
+    let name = name.to_string();
+    notion_auth::with_token(&app, |token| {
+        let (db_id, props, name, date, course, since) =
+            (db_id.clone(), props.clone(), name.clone(), date_iso.clone(), course.clone(), existing_since.clone());
+        async move {
+            let page = NewPage { name: &name, date: date.as_deref(), course_id: course.as_deref(), existing_since: since.as_deref() };
+            create_inner(API, &token, &db_id, &props, page).await
+        }
+    })
     .await
 }
 
