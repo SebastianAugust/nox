@@ -15,8 +15,10 @@ import {
   useOutboxTransport,
   type CreatePayload,
   type Transport,
+  resolveConflict,
+  type UpdateOutcome,
   type UpdatePayload,
-  type WriteResult,
+  type UpdateRequest,
 } from "./notionOutbox";
 import type { NotionRow } from "./notionMapping";
 
@@ -194,22 +196,25 @@ describe("dates for Notion", () => {
   });
 });
 
-// ── Title/date updates, the conflict rule, merging ──
+// ── Title/date updates: per-field compare-and-set ──
 
 /**
- * A fake Notion page with state. Like Rust: a call with `syncedAt` reads the
- * page first and answers `stale` (writing nothing) when it was edited in the
- * sync's minute or later; otherwise it applies only title/date/done.
+ * A fake Notion page with state, behaving like Rust. Done: a call with
+ * `syncedAt` answers `stale` when the page was edited in the sync's minute or
+ * later. Title/date: per-field compare-and-set on the current values (no
+ * timestamps); `check_only` writes nothing. `beforeWrite` runs between the
+ * check and the write (a Notion edit landing in between).
  */
-function fakeNotion(start: { name: string; date: string; edited: string; done?: boolean }) {
-  const page = { ...start, done: start.done ?? false };
+function fakeNotion(start: { name: string; date: string | null; edited?: string; done?: boolean }) {
+  const page = { name: start.name, date: start.date, edited: start.edited ?? "2026-11-04T09:00:00.000Z", done: start.done ?? false };
   const fail: { kind: string }[] = [];
+  const hooks: { beforeWrite?: () => void | Promise<void> } = {};
   const toRow = (): NotionRow => ({
     id: PAGE,
     archived: false,
     properties: {
       Name: { type: "title", title: [{ plain_text: page.name }] },
-      Date: { type: "date", date: { start: page.date } },
+      Date: { type: "date", date: page.date ? { start: page.date } : null },
       Done: { type: "checkbox", checkbox: page.done },
       Grade: { type: "number", number: 90 },
     },
@@ -231,20 +236,39 @@ function fakeNotion(start: { name: string; date: string; edited: string; done?: 
     async create() {
       throw new Error("not used here");
     },
-    async update(p: UpdatePayload, syncedAt): Promise<WriteResult> {
-      calls.push(`update ${JSON.stringify({ name: p.name, date: p.date_iso })} synced=${syncedAt ?? "-"}`);
+    async update(req: UpdateRequest): Promise<UpdateOutcome> {
+      calls.push(`${req.check_only ? "check" : "write"} ${JSON.stringify({ name: req.name, date: req.date })}`);
       if (fail.length) throw fail.shift();
-      if (staleSince(syncedAt)) return { stale: true, written: false, row: toRow() };
-      if (p.name !== null) page.name = p.name;
-      if (p.date_iso !== null) page.date = p.date_iso;
-      return { stale: false, written: true, row: toRow() };
+      if (!req.check_only) await hooks.beforeWrite?.();
+      const written: UpdateOutcome["written"] = [];
+      const conflicts: UpdateOutcome["conflicts"] = [];
+      const changes: { name?: string; date?: string } = {};
+      if (req.name) {
+        if (page.name === req.name.value) {
+          // already so
+        } else if (page.name === req.name.base) changes.name = req.name.value;
+        else conflicts.push({ field: "name", notion: page.name });
+      }
+      if (req.date) {
+        if (page.date === req.date.value) {
+          // already so
+        } else if (page.date === req.date.base) changes.date = req.date.value;
+        else conflicts.push({ field: "date", notion: page.date });
+      }
+      if (!req.check_only) {
+        if (changes.name !== undefined) (page.name = changes.name), written.push("name");
+        if (changes.date !== undefined) (page.date = changes.date), written.push("date");
+      }
+      return { written, conflicts, row: toRow() };
     },
   };
-  return { page, fail, transport };
+  return { page, fail, hooks, transport };
 }
 
 const SYNCED = "2026-11-04T10:00:30.000Z";
 const local = () => rows(`SELECT name, due_date, status FROM notion_assignments WHERE notion_id = '${PAGE}'`)[0];
+const outbox = () => rows("SELECT id, status, payload, last_error FROM notion_outbox WHERE op = 'update' ORDER BY id");
+const writes = () => calls.filter((c) => c.startsWith("write"));
 
 describe("update title and date", () => {
   beforeEach(() => {
@@ -259,69 +283,196 @@ describe("update title and date", () => {
     expect(await queueUpdate(PAGE, { name: "  " })).toBe("empty");
     expect(await queueUpdate(PAGE, {})).toBe("empty");
     expect(await queueUpdate("99999999-0000-0000-0000-000000000000", { name: "x" })).toBe("missing");
+    // The values Bas saw: nothing changed, so nothing is queued (a diff, never the whole form).
+    expect(await queueUpdate(PAGE, { name: "Essay", due_date: "2026-11-06" })).toBe("unchanged");
     expect(rows("SELECT * FROM notion_outbox")).toEqual([]);
   });
 
-  it("changes the local row at once and sends only the new title/date", async () => {
-    const n = fakeNotion({ name: "Essay", date: "2026-11-06", edited: "2026-11-04T09:00:00.000Z" });
+  it("changes the local row at once and sends only the new title/date, each with its base", async () => {
+    const n = fakeNotion({ name: "Essay", date: "2026-11-06" });
     useOutboxTransport(n.transport);
     expect(await queueUpdate(PAGE, { name: "Essay final", due_date: "2026-11-08" })).toBe("queued");
     expect(local()).toMatchObject({ name: "Essay final", due_date: "2026-11-08" });
     expect(await flushOutbox()).toEqual({ sent: 1, failed: 0 });
-    expect(calls).toEqual([`update {"name":"Essay final","date":"2026-11-08"} synced=${SYNCED}`]);
+    const req = JSON.stringify({ name: { base: "Essay", value: "Essay final" }, date: { base: "2026-11-06", value: "2026-11-08" } });
+    expect(calls).toEqual([`check ${req}`, `write ${req}`]);
     expect(n.page).toMatchObject({ name: "Essay final", date: "2026-11-08" });
     expect(local()).toMatchObject({ name: "Essay final", due_date: "2026-11-08" });
   });
 
-  it("merges updates for the same page instead of stacking them", async () => {
+  it("merges updates for the same page; each field keeps the base from its first edit", async () => {
     await queueUpdate(PAGE, { name: "A" });
     await queueUpdate(PAGE, { due_date: "2026-11-09" });
-    await queueUpdate(PAGE, { name: "B" });
+    await queueUpdate(PAGE, { name: "B", base_name: "A" });
     const out = rows("SELECT op, payload FROM notion_outbox");
     expect(out).toHaveLength(1);
     const p = JSON.parse(out[0].payload as string) as UpdatePayload;
-    // Newest values win; the first edit's base and sync time stay.
-    expect(p).toMatchObject({ name: "B", date_iso: "2026-11-09", base_name: "Essay", base_due: "2026-11-06", synced_at: SYNCED });
+    expect(p).toMatchObject({ name: "B", base_name: "Essay", date_iso: "2026-11-09", base_due: "2026-11-06" });
+    // Typing the title back to what it was drops it from the write.
+    await queueUpdate(PAGE, { name: "Essay", base_name: "B" });
+    expect(JSON.parse(rows("SELECT payload FROM notion_outbox")[0].payload as string)).toMatchObject({ name: null, date_iso: "2026-11-09" });
+    expect(local()).toMatchObject({ name: "Essay" });
   });
 
-  it("edited in Notion since the sync: refreshes the local copy first, then writes on top", async () => {
-    // Bas changed the date in Notion after the sync; Nox changes the title.
+  // The bug Bas hit: the title was renamed in Notion, then only the date was changed in Nox.
+  for (const [when, edited] of [
+    ["in the same minute as the sync", "2026-11-04T10:00:00.000Z"],
+    ["after the sync", "2026-11-04T10:07:00.000Z"],
+    ["with a last_edited_time older than the sync (lag, clock skew)", "2026-11-04T09:59:00.000Z"],
+  ] as const) {
+    it(`title renamed in Notion ${when}, date changed in Nox: Notion's title stays, the date is written`, async () => {
+      const n = fakeNotion({ name: "TES dari Notion", date: "2026-11-06", edited });
+      useOutboxTransport(n.transport);
+      expect(await queueUpdate(PAGE, { due_date: "2026-11-09", base_due: "2026-11-06" })).toBe("queued");
+      expect(await flushOutbox()).toEqual({ sent: 1, failed: 0 });
+      expect(writes()).toEqual([`write ${JSON.stringify({ name: null, date: { base: "2026-11-06", value: "2026-11-09" } })}`]);
+      expect(n.page).toMatchObject({ name: "TES dari Notion", date: "2026-11-09" });
+      expect(local()).toMatchObject({ name: "TES dari Notion", due_date: "2026-11-09" });
+
+      // The details panel still showed "Essay" when the name changed under it;
+      // on blur it reports the title with the value Bas saw: nothing changed.
+      expect(await queueUpdate(PAGE, { name: "Essay", base_name: "Essay" })).toBe("unchanged");
+      await flushOutbox();
+      expect(n.page.name).toBe("TES dari Notion");
+    });
+  }
+
+  it("a stale title sent along is never written over Notion's: it is a conflict", async () => {
+    // Even if a caller sends the old title as a change, its base is checked.
+    const n = fakeNotion({ name: "TES dari Notion", date: "2026-11-06" });
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { name: "Essay v2", base_name: "Essay", due_date: "2026-11-09" });
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 });
+    expect(n.page).toMatchObject({ name: "TES dari Notion", date: "2026-11-09" });
+    expect(local()).toMatchObject({ name: "TES dari Notion", due_date: "2026-11-09" });
+  });
+
+  it("date changed in Notion, title changed in Nox: Notion's date stays, the title is written", async () => {
     const n = fakeNotion({ name: "Essay", date: "2026-11-10", edited: "2026-11-04T10:05:00.000Z" });
     useOutboxTransport(n.transport);
     await queueUpdate(PAGE, { name: "Essay v2" });
     expect(await flushOutbox()).toEqual({ sent: 1, failed: 0 });
-    expect(calls).toEqual([
-      `update {"name":"Essay v2","date":null} synced=${SYNCED}`, // read: stale, nothing written
-      `update {"name":"Essay v2","date":null} synced=-`, // write on fresh data
-    ]);
-    // Notion's date edit survived; the title is Nox's.
     expect(n.page).toMatchObject({ name: "Essay v2", date: "2026-11-10" });
     expect(local()).toMatchObject({ name: "Essay v2", due_date: "2026-11-10" });
   });
 
-  it("the same field changed in Notion is a conflict: Notion wins, shown, Retry applies Nox's value", async () => {
-    const n = fakeNotion({ name: "Essay (Notion)", date: "2026-11-06", edited: "2026-11-04T10:05:00.000Z" });
+  it("one field in conflict: the other is written, the conflict keeps both values and is shown", async () => {
+    const n = fakeNotion({ name: "Essay", date: "2026-11-10" });
     useOutboxTransport(n.transport);
-    await queueUpdate(PAGE, { name: "Essay (Nox)" });
+    await queueUpdate(PAGE, { name: "Essay v2", due_date: "2026-11-08" });
     expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 });
-    expect(calls).toHaveLength(1); // nothing written
-    expect(n.page.name).toBe("Essay (Notion)");
-    expect(local()).toMatchObject({ name: "Essay (Notion)" });
-    const [row] = rows("SELECT id, status, last_error FROM notion_outbox");
-    expect(row).toMatchObject({ status: "failed", last_error: JSON.stringify({ kind: "conflict", fields: ["name"] }) });
-    expect((await failedWrites()).get(PAGE)).toEqual({ kind: "conflict", fields: ["name"] });
-    // A sync does not put Nox's value back over Notion's while it stands.
-    t.raw.exec(`UPDATE notion_assignments SET name = 'Essay (Notion)'`);
-    await applyOutboxOverlay();
-    expect(local()).toMatchObject({ name: "Essay (Notion)" });
+    expect(n.page).toMatchObject({ name: "Essay v2", date: "2026-11-10" });
+    expect(local()).toMatchObject({ name: "Essay v2", due_date: "2026-11-10" });
+    const [row] = outbox();
+    expect(row.status).toBe("failed");
+    expect(JSON.parse(row.payload as string)).toMatchObject({ name: null, date_iso: "2026-11-08", base_due: "2026-11-06" });
+    const e = { kind: "conflict", fields: ["date"], values: [{ field: "date", mine: "2026-11-08", notion: "2026-11-10", notion_raw: "2026-11-10" }] };
+    expect(JSON.parse(row.last_error as string)).toEqual(e);
+    expect((await failedWrites()).get(PAGE)).toEqual({ id: row.id, op: "update", error: e });
+  });
 
+  it("both fields changed on both sides: nothing written, both conflicts; 'use Notion's value' settles it", async () => {
+    const n = fakeNotion({ name: "Notion title", date: "2026-11-10" });
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { name: "Nox title", due_date: "2026-11-08" });
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 });
+    expect(writes()).toHaveLength(1);
+    expect(n.page).toMatchObject({ name: "Notion title", date: "2026-11-10" });
+    expect(local()).toMatchObject({ name: "Notion title", due_date: "2026-11-10" });
+    const [row] = outbox();
+    expect(JSON.parse(row.last_error as string)).toMatchObject({ kind: "conflict", fields: ["name", "date"] });
+    // A sync does not put Nox's values back over Notion's while it stands.
+    await applyOutboxOverlay();
+    expect(local()).toMatchObject({ name: "Notion title", due_date: "2026-11-10" });
+
+    await resolveConflict(row.id as number, "notion");
+    expect(outbox()[0].status).toBe("resolved");
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 0 });
+    expect(n.page).toMatchObject({ name: "Notion title", date: "2026-11-10" });
+    expect((await failedWrites()).size).toBe(0);
+    expect((await outboxStatus()).failed).toEqual([]);
+  });
+
+  it("retry after a conflict ('use my value') writes over the Notion value seen, not over a newer one", async () => {
+    const n = fakeNotion({ name: "Notion title", date: "2026-11-06" });
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { name: "Nox title" });
+    await flushOutbox();
+    const [row] = outbox();
+    await resolveConflict(row.id as number, "mine");
+    expect(local()).toMatchObject({ name: "Nox title" });
+    expect(JSON.parse(outbox()[0].payload as string)).toMatchObject({ name: "Nox title", base_name: "Notion title" });
+    // Notion changed again before the retry went out: a new conflict, no overwrite.
+    n.page.name = "Notion title 2";
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 });
+    expect(n.page.name).toBe("Notion title 2");
+    // Retry on Integrations means the same: use my value, over what Notion has now.
     await retryOutbox(row.id as number);
     expect(await flushOutbox()).toEqual({ sent: 1, failed: 0 });
-    expect(n.page.name).toBe("Essay (Nox)");
+    expect(n.page.name).toBe("Nox title");
+    expect(outbox()[0].status).toBe("sent");
+  });
+
+  it("a Notion edit between the check and the write is still caught (Rust compares right before the PATCH)", async () => {
+    const n = fakeNotion({ name: "Essay", date: "2026-11-06" });
+    n.hooks.beforeWrite = () => {
+      n.page.name = "Edited meanwhile";
+    };
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { name: "Essay v2", due_date: "2026-11-09" });
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 });
+    expect(n.page).toMatchObject({ name: "Edited meanwhile", date: "2026-11-09" });
+    expect(local()).toMatchObject({ name: "Edited meanwhile" });
+  });
+
+  it("editing a field that is in conflict again settles that conflict with the new edit", async () => {
+    const n = fakeNotion({ name: "Notion title", date: "2026-11-06" });
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { name: "Nox title" });
+    await flushOutbox();
+    expect(local()).toMatchObject({ name: "Notion title" });
+    // Bas now sees Notion's title and types a new one.
+    await queueUpdate(PAGE, { name: "Final", base_name: "Notion title" });
+    expect(outbox().map((r) => r.status)).toEqual(["resolved", "pending"]);
+    expect(await flushOutbox()).toEqual({ sent: 1, failed: 0 });
+    expect(n.page.name).toBe("Final");
+  });
+
+  it("refresh fails (the mapping cannot read the page): nothing is written, shown, Retry works once fixed", async () => {
+    set("notion_map_title", "Judul"); // no such property on the page
+    const n = fakeNotion({ name: "TES dari Notion", date: "2026-11-06" });
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { name: "Essay v2" });
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 });
+    expect(writes()).toEqual([]);
+    expect(n.page.name).toBe("TES dari Notion");
+    const [row] = outbox();
+    expect(row).toMatchObject({ status: "failed", last_error: '{"kind":"unverified"}' });
+    expect(local()).toMatchObject({ name: "Essay v2" }); // the unsent edit stays visible, marked failed
+    set("notion_map_title", "");
+    await retryOutbox(row.id as number);
+    expect(await flushOutbox()).toEqual({ sent: 0, failed: 1 }); // and is then checked: a conflict
+    expect(n.page.name).toBe("TES dari Notion");
+  });
+
+  it("an edit merged in while the write was being sent is not lost", async () => {
+    const n = fakeNotion({ name: "Essay", date: "2026-11-06" });
+    let once = true;
+    n.hooks.beforeWrite = async () => {
+      if (!once) return;
+      once = false;
+      await queueUpdate(PAGE, { name: "Essay v2" });
+      void flushOutbox(); // what the pet window does on "notion:outbox"
+    };
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { due_date: "2026-11-09" });
+    await flushOutbox();
+    expect(n.page).toMatchObject({ name: "Essay v2", date: "2026-11-09" });
+    expect(outbox().map((r) => r.status)).toEqual(["sent"]);
   });
 
   it("a 403 fails with the read-only error after the attempts, and is not reverted", async () => {
-    const n = fakeNotion({ name: "Essay", date: "2026-11-06", edited: "2026-11-04T09:00:00.000Z" });
+    const n = fakeNotion({ name: "Essay", date: "2026-11-06" });
     n.fail.push(...Array.from({ length: MAX_ATTEMPTS }, () => ({ kind: "readOnly" })));
     useOutboxTransport(n.transport);
     await queueUpdate(PAGE, { due_date: "2026-11-20", due_time: "23:59" });
@@ -335,6 +486,15 @@ describe("update title and date", () => {
     await applyOutboxOverlay();
     expect(local()).toMatchObject({ due_date: "2026-11-20 23:59" });
     expect((await outboxStatus()).failed.map((f) => [f.op, f.title])).toEqual([["update", "Essay"]]);
+  });
+
+  it("a timed base is sent to Rust as a Notion date with the local offset", async () => {
+    t.raw.exec(`UPDATE notion_assignments SET due_date = '2026-11-06 18:30'`);
+    const n = fakeNotion({ name: "Essay", date: toNotionDate("2026-11-06", "18:30") });
+    useOutboxTransport(n.transport);
+    await queueUpdate(PAGE, { due_date: "2026-11-07", due_time: "09:00" });
+    expect(await flushOutbox()).toEqual({ sent: 1, failed: 0 });
+    expect(n.page.date).toBe(toNotionDate("2026-11-07", "09:00"));
   });
 });
 

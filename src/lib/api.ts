@@ -20,7 +20,9 @@ export type ApiErrorKind =
   | "writesOff"
   | "readOnly"
   // Outbox only: a title or date was also changed in Notion; Notion's value was kept.
-  | "conflict";
+  | "conflict"
+  // Outbox only: Notion's current value could not be checked, so nothing was written.
+  | "unverified";
 
 export type ApiError = { kind: ApiErrorKind; status?: number };
 
@@ -61,6 +63,8 @@ export function apiErrorText(err: unknown, service: Service): string {
       return t("api.readOnly");
     case "conflict":
       return t("api.conflict");
+    case "unverified":
+      return t("api.unverified");
     default:
       return t("api.badResponse");
   }

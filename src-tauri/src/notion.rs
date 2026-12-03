@@ -15,15 +15,20 @@
 //! written). Property names come from the mapping settings, are checked, and
 //! are the only keys a write body can contain.
 //!
-//! Conflict rule for updates (Done, title, date): the page is always read
-//! first. When the caller passes the local `syncedAt` and the page was edited
-//! in Notion since then, nothing is written and the fresh page comes back as
-//! `stale`; the frontend refreshes its copy and calls again without
-//! `syncedAt` to write on top of the fresh data.
+//! Conflict rule for title and date: per-field compare-and-set, no
+//! timestamps. The caller sends, per field, the value Bas saw (`base`) and
+//! the new value. The page is read right before the PATCH, and a field is
+//! written only while Notion still holds the base value (or nothing is
+//! written for it when Notion already holds the new value). A field that
+//! Notion changed to something else is not written; it comes back as a
+//! conflict with Notion's value, and the other field is still written.
+//!
+//! Done keeps the older rule: with `syncedAt`, a page edited in Notion since
+//! then comes back `stale` and the frontend refreshes before writing.
 
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 use tokio::sync::Mutex;
@@ -217,7 +222,7 @@ fn valid_date(s: &str) -> bool {
             || (b.len() <= 29 && b[10] == b'T' && s[11..].chars().all(|c| c.is_ascii_digit() || ":+-.Z".contains(c))))
 }
 
-/// What an update did. `stale`: the page changed in Notion since `syncedAt`,
+/// What a Done write did. `stale`: the page changed in Notion since `syncedAt`,
 /// so nothing was written and `row` is the fresh page. Otherwise `row` is
 /// the page as Notion has it afterwards (`written` false when it already had
 /// those values).
@@ -292,29 +297,111 @@ fn plain_title(prop: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Read the page (conflict rule), then set only its title and/or date: the
-/// two keys from the mapping, and only those that differ.
+/// A title change: what Bas saw (`base`) and what he wants (`value`).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct NameChange {
+    pub base: String,
+    pub value: String,
+}
+
+/// A date change: the Notion date start Bas saw (`base`, None = no date)
+/// and the new start (`value`).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct DateChange {
+    pub base: Option<String>,
+    pub value: String,
+}
+
+/// A field Notion changed to something other than the base: not written.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldConflict {
+    field: &'static str,
+    /// Notion's current value (title text or date start; None = empty).
+    notion: Option<String>,
+}
+
+/// What a title/date update did: the fields written, the fields left alone
+/// because Notion holds another value, and the page as Notion has it now.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOutcome {
+    written: Vec<&'static str>,
+    conflicts: Vec<FieldConflict>,
+    row: NotionRow,
+}
+
+/// Two Notion date starts are the same: both empty, the same day (date
+/// only), or the same instant (with time; offsets and ".000" may differ).
+fn same_date(a: Option<&str>, b: Option<&str>) -> bool {
+    use chrono::DateTime;
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            if a.len() == 10 || b.len() == 10 {
+                return a == b;
+            }
+            match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
+                (Ok(x), Ok(y)) => x == y,
+                _ => a.replace(".000", "") == b.replace(".000", ""),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Compare-and-set of one field: write when Notion still holds the base,
+/// skip when it already holds the new value, otherwise a conflict.
+enum Cas {
+    Write,
+    Same,
+    Conflict,
+}
+
+fn cas<T: ?Sized>(current: &T, base: &T, value: &T, eq: impl Fn(&T, &T) -> bool) -> Cas {
+    if eq(current, value) {
+        Cas::Same
+    } else if eq(current, base) {
+        Cas::Write
+    } else {
+        Cas::Conflict
+    }
+}
+
+/// Read the page right before writing, then set only its title and/or date
+/// (the two keys from the mapping), each only when Notion still holds the
+/// value Bas saw. With `check_only`, nothing is written: the conflicts and
+/// the page as it is come back.
 async fn update_inner(
     base: &str,
     token: &str,
     page_id: &str,
     props: &WriteProps,
-    name: Option<&str>,
-    date: Option<&str>,
-    synced_at: Option<&str>,
-) -> Result<UpdateResult, ApiError> {
-    let page = match read_for_update(base, token, page_id, synced_at).await? {
+    name: Option<&NameChange>,
+    date: Option<&DateChange>,
+    check_only: bool,
+) -> Result<UpdateOutcome, ApiError> {
+    let page = match read_for_update(base, token, page_id, None).await? {
         Ok(page) => page,
-        Err(fresh) => return Ok(UpdateResult { stale: true, written: false, row: fresh }),
+        Err(_) => return Err(ApiError::BadResponse), // unreachable without syncedAt
     };
     let current = &page["properties"];
     let mut changes = serde_json::Map::new();
+    let mut written = Vec::new();
+    let mut conflicts = Vec::new();
     if let Some(n) = name {
-        if current[&props.title]["type"].as_str() != Some("title") {
+        if current[&props.title]["type"].as_str() != Some("title") || !current[&props.title]["title"].is_array() {
+            // Notion's value cannot be read, so it cannot be compared: write nothing.
             return Err(ApiError::Invalid);
         }
-        if plain_title(&current[&props.title]) != n {
-            changes.insert(props.title.clone(), json!({ "title": [{ "text": { "content": n } }] }));
+        let now = plain_title(&current[&props.title]);
+        match cas(now.trim(), n.base.trim(), n.value.trim(), |a, b| a == b) {
+            Cas::Write => {
+                changes.insert(props.title.clone(), json!({ "title": [{ "text": { "content": n.value.trim() } }] }));
+                written.push("name");
+            }
+            Cas::Same => {}
+            Cas::Conflict => conflicts.push(FieldConflict { field: "name", notion: Some(now.trim().to_string()) }),
         }
     }
     if let Some(d) = date {
@@ -322,16 +409,22 @@ async fn update_inner(
             return Err(ApiError::Invalid);
         }
         let now = current[&props.date]["date"]["start"].as_str();
-        let same = now.is_some_and(|s| s == d || s.replace(".000", "") == d);
-        if !same {
-            changes.insert(props.date.clone(), json!({ "date": { "start": d } }));
+        let eq = |a: &Option<&str>, b: &Option<&str>| same_date(*a, *b);
+        match cas(&now, &d.base.as_deref(), &Some(d.value.as_str()), eq) {
+            Cas::Write => {
+                changes.insert(props.date.clone(), json!({ "date": { "start": d.value } }));
+                written.push("date");
+            }
+            Cas::Same => {}
+            Cas::Conflict => conflicts.push(FieldConflict { field: "date", notion: now.map(str::to_string) }),
         }
     }
-    if changes.is_empty() {
-        return Ok(UpdateResult { stale: false, written: false, row: row_of(&page).ok_or(ApiError::BadResponse)? });
+    if check_only || changes.is_empty() {
+        let row = row_of(&page).ok_or(ApiError::BadResponse)?;
+        return Ok(UpdateOutcome { written: if check_only { Vec::new() } else { written }, conflicts, row });
     }
     let row = patch(base, token, page_id, changes).await?;
-    Ok(UpdateResult { stale: false, written: true, row })
+    Ok(UpdateOutcome { written, conflicts, row })
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -404,34 +497,39 @@ pub async fn notion_set_done(app: AppHandle, page_id: String, done: bool, synced
     .await
 }
 
-/// Change the title and/or date of an assignment page; nothing else. Same
-/// `syncedAt` rule as `notion_set_done`.
+/// Change the title and/or date of an assignment page; nothing else. Each
+/// field carries the value Bas saw and is written only while Notion still
+/// holds it (see the module notes). `checkOnly` reads and compares without
+/// writing.
 #[tauri::command]
 pub async fn notion_update_assignment(
     app: AppHandle,
     page_id: String,
-    name: Option<String>,
-    date_iso: Option<String>,
-    synced_at: Option<String>,
-) -> Result<UpdateResult, ApiError> {
+    name: Option<NameChange>,
+    date: Option<DateChange>,
+    check_only: Option<bool>,
+) -> Result<UpdateOutcome, ApiError> {
     let id = clean_id(&page_id)?;
-    let name = name.as_deref().map(str::trim);
-    if name.is_some_and(|n| n.is_empty() || n.chars().count() > MAX_NAME) {
+    if let Some(n) = &name {
+        let value = n.value.trim();
+        if value.is_empty() || value.chars().count() > MAX_NAME || n.base.chars().count() > MAX_NAME {
+            return Err(ApiError::Invalid);
+        }
+    }
+    if let Some(d) = &date {
+        if !valid_date(&d.value) || d.base.as_deref().is_some_and(|b| !valid_date(b)) {
+            return Err(ApiError::Invalid);
+        }
+    }
+    if name.is_none() && date.is_none() {
         return Err(ApiError::Invalid);
     }
-    if date_iso.as_deref().is_some_and(|d| !valid_date(d)) {
-        return Err(ApiError::Invalid);
-    }
-    if name.is_none() && date_iso.is_none() {
-        return Err(ApiError::Invalid);
-    }
-    check_synced(synced_at.as_deref())?;
     writes_enabled(&app).await?;
     let props = write_props(&app).await?;
-    let name = name.map(str::to_string);
+    let check_only = check_only.unwrap_or(false);
     notion_auth::with_token(&app, |token| {
-        let (id, props, name, date, synced) = (id.clone(), props.clone(), name.clone(), date_iso.clone(), synced_at.clone());
-        async move { update_inner(API, &token, &id, &props, name.as_deref(), date.as_deref(), synced.as_deref()).await }
+        let (id, props, name, date) = (id.clone(), props.clone(), name.clone(), date.clone());
+        async move { update_inner(API, &token, &id, &props, name.as_ref(), date.as_ref(), check_only).await }
     })
     .await
 }
@@ -690,16 +788,30 @@ mod tests {
         serde_json::from_str(entry.splitn(3, ' ').nth(2).unwrap()).unwrap()
     }
 
+    fn nm(base: &str, value: &str) -> NameChange {
+        NameChange { base: base.into(), value: value.into() }
+    }
+
+    fn dt(base: Option<&str>, value: &str) -> DateChange {
+        DateChange { base: base.map(str::to_string), value: value.into() }
+    }
+
+    fn update(base: &str, name: Option<NameChange>, date: Option<DateChange>) -> Result<UpdateOutcome, ApiError> {
+        run(update_inner(base, "tok", PAGE, &props(), name.as_ref(), date.as_ref(), false))
+    }
+
     #[test]
     fn update_writes_only_title_and_date() {
         let (base, log) = mock(vec![
             ("GET /pages/", 200, full_page("old", "2026-11-06", "2026-11-04T01:00:00.000Z")),
             ("PATCH /pages/", 200, full_page("new", "2026-11-07T23:59:00+07:00", "2026-11-04T02:00:00.000Z")),
         ]);
-        let r = run(update_inner(&base, "tok", PAGE, &props(), Some("new"), Some("2026-11-07T23:59:00+07:00"), None)).unwrap();
-        assert!(r.written && !r.stale);
+        let r = update(&base, Some(nm("old", "new")), Some(dt(Some("2026-11-06"), "2026-11-07T23:59:00+07:00"))).unwrap();
+        assert_eq!(r.written, vec!["name", "date"]);
+        assert!(r.conflicts.is_empty());
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with(&format!("GET /pages/{PAGE}")), "read right before the write");
         assert!(log[1].starts_with(&format!("PATCH /pages/{PAGE}")));
         // The allow-list: Name and Date only, never Grade, Weight, Weighted Mark, Done, Courses.
         assert_eq!(
@@ -716,26 +828,119 @@ mod tests {
             ("GET /pages/", 200, full_page("same", "2026-11-06", "2026-11-04T01:00:00.000Z")),
             ("PATCH /pages/", 200, full_page("same", "2026-11-08", "2026-11-04T02:00:00.000Z")),
         ]);
-        run(update_inner(&base, "tok", PAGE, &props(), Some("same"), Some("2026-11-08"), None)).unwrap();
+        update(&base, None, Some(dt(Some("2026-11-06"), "2026-11-08"))).unwrap();
         assert_eq!(body_of(&log.lock().unwrap()[1]), json!({ "properties": { "Date": { "date": { "start": "2026-11-08" } } } }));
 
+        // Notion already holds the new values: nothing to write, no conflict.
         let (base, log) = mock(vec![("GET /pages/", 200, full_page("same", "2026-11-06T18:30:00.000+07:00", "2026-11-04T01:00:00.000Z"))]);
-        let r = run(update_inner(&base, "tok", PAGE, &props(), Some("same"), Some("2026-11-06T18:30:00+07:00"), None)).unwrap();
-        assert!(!r.written);
+        let r = update(&base, Some(nm("older", "same")), Some(dt(Some("2026-11-01"), "2026-11-06T18:30:00+07:00"))).unwrap();
+        assert!(r.written.is_empty() && r.conflicts.is_empty());
         assert_eq!(log.lock().unwrap().len(), 1, "no PATCH when nothing differs");
     }
 
     #[test]
-    fn a_page_edited_since_the_sync_comes_back_stale_and_nothing_is_written() {
+    fn title_changed_in_notion_then_date_in_nox_keeps_notion_title() {
+        // Bas renamed it in Notion; Nox only changes the date.
         let (base, log) = mock(vec![
-            ("GET /pages/", 200, full_page("edited in Notion", "2026-11-06", "2026-11-04T10:05:00.000Z")),
-            ("PATCH /pages/", 200, full_page("x", "2026-11-06", "2026-11-04T10:06:00.000Z")),
+            ("GET /pages/", 200, full_page("TES dari Notion", "2026-11-06", "2026-11-04T10:00:00.000Z")),
+            ("PATCH /pages/", 200, full_page("TES dari Notion", "2026-11-09", "2026-11-04T10:01:00.000Z")),
         ]);
-        let r = run(update_inner(&base, "tok", PAGE, &props(), Some("new"), None, Some("2026-11-04T10:00:30.000Z"))).unwrap();
-        assert!(r.stale && !r.written);
-        assert_eq!(r.row.properties["Name"]["title"][0]["plain_text"], json!("edited in Notion"));
+        let r = update(&base, None, Some(dt(Some("2026-11-06"), "2026-11-09"))).unwrap();
+        assert_eq!(r.written, vec!["date"]);
+        assert_eq!(body_of(&log.lock().unwrap()[1]), json!({ "properties": { "Date": { "date": { "start": "2026-11-09" } } } }));
+
+        // Even when Nox sends the title it saw unchanged-looking (stale) along: not written, a conflict.
+        let (base, log) = mock(vec![
+            ("GET /pages/", 200, full_page("TES dari Notion", "2026-11-06", "2026-11-04T10:00:00.000Z")),
+            ("PATCH /pages/", 200, full_page("TES dari Notion", "2026-11-09", "2026-11-04T10:01:00.000Z")),
+        ]);
+        let r = update(&base, Some(nm("Essay", "Essay v2")), Some(dt(Some("2026-11-06"), "2026-11-09"))).unwrap();
+        assert_eq!(r.written, vec!["date"]);
+        assert_eq!(r.conflicts, vec![FieldConflict { field: "name", notion: Some("TES dari Notion".into()) }]);
+        let log = log.lock().unwrap();
+        assert_eq!(body_of(&log[1]), json!({ "properties": { "Date": { "date": { "start": "2026-11-09" } } } }), "the title is not in the body");
+    }
+
+    #[test]
+    fn date_changed_in_notion_then_title_in_nox_keeps_notion_date() {
+        let (base, log) = mock(vec![
+            ("GET /pages/", 200, full_page("Essay", "2026-11-10", "2026-11-04T10:00:00.000Z")),
+            ("PATCH /pages/", 200, full_page("Essay v2", "2026-11-10", "2026-11-04T10:01:00.000Z")),
+        ]);
+        let r = update(&base, Some(nm("Essay", "Essay v2")), Some(dt(Some("2026-11-06"), "2026-11-08"))).unwrap();
+        assert_eq!(r.written, vec!["name"]);
+        assert_eq!(r.conflicts, vec![FieldConflict { field: "date", notion: Some("2026-11-10".into()) }]);
+        assert_eq!(body_of(&log.lock().unwrap()[1]), json!({ "properties": { "Name": { "title": [{ "text": { "content": "Essay v2" } }] } } }));
+    }
+
+    #[test]
+    fn both_fields_changed_on_both_sides_writes_nothing() {
+        let (base, log) = mock(vec![
+            ("GET /pages/", 200, full_page("Notion title", "2026-11-10", "2026-11-04T10:00:00.000Z")),
+            ("PATCH /pages/", 200, full_page("x", "2026-11-10", "2026-11-04T10:01:00.000Z")),
+        ]);
+        let r = update(&base, Some(nm("Essay", "Nox title")), Some(dt(Some("2026-11-06"), "2026-11-08"))).unwrap();
+        assert!(r.written.is_empty());
+        assert_eq!(
+            r.conflicts,
+            vec![
+                FieldConflict { field: "name", notion: Some("Notion title".into()) },
+                FieldConflict { field: "date", notion: Some("2026-11-10".into()) },
+            ]
+        );
+        assert_eq!(log.lock().unwrap().len(), 1, "no PATCH");
+    }
+
+    #[test]
+    fn no_timestamps_involved_an_old_last_edited_time_does_not_hide_a_change() {
+        // last_edited_time far in the past (lag, clock skew, same minute): the
+        // values decide, not the time.
+        let (base, log) = mock(vec![("GET /pages/", 200, full_page("Notion title", "2026-11-06", "2020-01-01T00:00:00.000Z"))]);
+        let r = update(&base, Some(nm("Essay", "Essay")), None).unwrap();
+        assert!(r.written.is_empty());
+        assert_eq!(r.conflicts, vec![FieldConflict { field: "name", notion: Some("Notion title".into()) }]);
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn check_only_reads_and_compares_but_never_writes() {
+        let (base, log) = mock(vec![
+            ("GET /pages/", 200, full_page("Essay", "2026-11-10", "2026-11-04T10:00:00.000Z")),
+            ("PATCH /pages/", 200, full_page("x", "2026-11-10", "2026-11-04T10:01:00.000Z")),
+        ]);
+        let r = run(update_inner(&base, "tok", PAGE, &props(), Some(&nm("Essay", "new")), Some(&dt(Some("2026-11-06"), "2026-11-08")), true)).unwrap();
+        assert!(r.written.is_empty());
+        assert_eq!(r.conflicts, vec![FieldConflict { field: "date", notion: Some("2026-11-10".into()) }]);
         assert_eq!(log.lock().unwrap().len(), 1, "read only");
-        // Done follows the same rule.
+    }
+
+    #[test]
+    fn dates_compare_by_day_or_instant() {
+        assert!(same_date(None, None));
+        assert!(!same_date(None, Some("2026-11-06")));
+        assert!(same_date(Some("2026-11-06"), Some("2026-11-06")));
+        assert!(!same_date(Some("2026-11-06"), Some("2026-11-06T00:00:00+07:00")));
+        assert!(same_date(Some("2026-11-06T18:30:00.000+07:00"), Some("2026-11-06T18:30:00+07:00")));
+        assert!(same_date(Some("2026-11-06T11:30:00.000Z"), Some("2026-11-06T18:30:00+07:00")));
+        assert!(!same_date(Some("2026-11-06T18:31:00+07:00"), Some("2026-11-06T18:30:00+07:00")));
+    }
+
+    #[test]
+    fn a_page_without_a_date_takes_a_new_date_when_the_base_was_empty() {
+        let mut p: Value = serde_json::from_str(&full_page("Essay", "2026-11-06", "2026-11-04T01:00:00.000Z")).unwrap();
+        p["properties"]["Date"]["date"] = Value::Null;
+        let (base, log) = mock(vec![("GET /pages/", 200, p.to_string()), ("PATCH /pages/", 200, full_page("Essay", "2026-11-08", "x"))]);
+        let r = update(&base, None, Some(dt(None, "2026-11-08"))).unwrap();
+        assert_eq!(r.written, vec!["date"]);
+        assert_eq!(log.lock().unwrap().len(), 2);
+        // But a base date against an emptied Notion date is a conflict.
+        let (base, _) = mock(vec![("GET /pages/", 200, p.to_string())]);
+        let r = update(&base, None, Some(dt(Some("2026-11-06"), "2026-11-08"))).unwrap();
+        assert_eq!(r.conflicts, vec![FieldConflict { field: "date", notion: None }]);
+    }
+
+    #[test]
+    fn a_page_edited_since_the_sync_comes_back_stale_for_done() {
         let (base, log) = mock(vec![("GET /pages/", 200, full_page("x", "2026-11-06", "2026-11-04T10:05:00.000Z"))]);
         let r = run(set_done_inner(&base, "tok", PAGE, "Done", true, Some("2026-11-04T10:00:00Z"))).unwrap();
         assert!(r.stale && !r.written);
@@ -743,19 +948,8 @@ mod tests {
     }
 
     #[test]
-    fn an_older_edit_is_not_stale_so_the_write_goes_through() {
-        let (base, log) = mock(vec![
-            ("GET /pages/", 200, full_page("old", "2026-11-06", "2026-11-04T09:00:00.000Z")),
-            ("PATCH /pages/", 200, full_page("new", "2026-11-06", "2026-11-04T10:06:00.000Z")),
-        ]);
-        let r = run(update_inner(&base, "tok", PAGE, &props(), Some("new"), None, Some("2026-11-04T10:00:30.000Z"))).unwrap();
-        assert!(r.written && !r.stale);
-        assert_eq!(log.lock().unwrap().len(), 2);
-    }
-
-    #[test]
     fn edits_in_the_sync_minute_count_as_newer() {
-        // Notion rounds last_edited_time down to the minute.
+        // Notion rounds last_edited_time down to the minute (Done only).
         assert!(edited_since(Some("2026-11-04T10:00:00.000Z"), "2026-11-04T10:00:40.000Z").unwrap());
         assert!(!edited_since(Some("2026-11-04T09:59:00.000Z"), "2026-11-04T10:00:40.000Z").unwrap());
         assert!(edited_since(None, "2026-11-04T10:00:40Z").unwrap());
@@ -768,14 +962,14 @@ mod tests {
             ("GET /pages/", 200, full_page("old", "2026-11-06", "2026-11-04T01:00:00.000Z")),
             ("PATCH /pages/", 403, r#"{"code":"restricted_resource"}"#.into()),
         ]);
-        let r = run(update_inner(&base, "tok", PAGE, &props(), Some("new"), None, None));
-        assert_eq!(r, Err(ApiError::ReadOnly));
+        assert_eq!(update(&base, Some(nm("old", "new")), None), Err(ApiError::ReadOnly));
 
         // A mapping that points the date at a non-date property writes nothing.
         let mut wrong = props();
         wrong.date = "Grade".into();
         let (base, log) = mock(vec![("GET /pages/", 200, full_page("old", "2026-11-06", "2026-11-04T01:00:00.000Z"))]);
-        assert_eq!(run(update_inner(&base, "tok", PAGE, &wrong, None, Some("2026-11-08"), None)), Err(ApiError::Invalid));
+        let r = run(update_inner(&base, "tok", PAGE, &wrong, None, Some(&dt(Some("2026-11-06"), "2026-11-08")), false));
+        assert_eq!(r, Err(ApiError::Invalid));
         assert_eq!(log.lock().unwrap().len(), 1, "no PATCH was sent");
     }
 
@@ -784,7 +978,7 @@ mod tests {
         let mut p: Value = serde_json::from_str(&full_page("x", "2026-11-06", "2026-11-04T01:00:00.000Z")).unwrap();
         p["archived"] = json!(true);
         let (base, log) = mock(vec![("GET /pages/", 200, p.to_string())]);
-        assert_eq!(run(update_inner(&base, "tok", PAGE, &props(), Some("y"), None, None)), Err(ApiError::NotFound));
+        assert_eq!(update(&base, Some(nm("x", "y")), None), Err(ApiError::NotFound));
         assert_eq!(log.lock().unwrap().len(), 1);
     }
 

@@ -152,3 +152,161 @@ The Todos page editing UI was not run in the app (types and build only).
 
 Extra for this delta: `/tugas ubah 1 <new title>` and `/tugas tunda 1 besok 23:59` from the pet
 chat and Telegram, then check the reply and Notion.
+
+## Perbaikan konflik
+
+Gate green after this fix: `tsc`, `build`, `npm test` (316), `cargo check` (no warnings),
+`cargo test` (125, 2 ignored as before). Nothing committed.
+
+### The bug
+
+Bas's manual test:
+
+1. Rename an assignment directly in Notion ("TES dari Notion").
+2. Before the next sync, change only the date of the same assignment in Nox.
+
+Result: the title went back to the old one. Expected: Notion's title stays, and only the date
+changes.
+
+### What was found (reproduced, not guessed)
+
+Before any fix, a temporary test file ran five scenarios against the old code, with a fake
+transport that behaves like the old Rust (the minute-rounded `last_edited_time` check, and a write
+of whatever name or date the payload holds):
+
+| # | Scenario on the old code | Result |
+|---|---|---|
+| R1 | Title renamed in Notion in the sync's minute; Nox sends only the date | passed: title kept |
+| R2 | Same, renamed in a later minute | passed: title kept |
+| R3 | The date write refreshes the local name to "TES dari Notion"; the details panel then reports the title it still shows ("Essay") on blur | **failed**: "Essay" written over Notion |
+| R4 | `refreshLocal` returns null (the mapping cannot read the page), and the payload has a title | **failed**: the conflict check was skipped and the title was written |
+| R5 | The Notion edit is not reflected in `last_edited_time` (lag or clock skew), and the payload carries the unchanged title | **failed**: the old title was written |
+
+What this proves for each candidate in the brief:
+
+- **(b) Minute rounding:** not the cause. R1 shows that an edit in the sync's minute is caught.
+- **(d) Optimistic local update:** not the cause. It uses `COALESCE(null, name)`, so a date-only
+  edit never touches the local title.
+- **(e) A sync in between:** not the cause. A sync only makes the local copy fresher and writes
+  nothing to Notion.
+- **The date-only path itself** never wrote the title. Old Rust `update_inner` only puts the title
+  in the PATCH body when `name` is `Some` (R1, R2). So in Bas's run, **a title must have been in
+  the payload**.
+- **(a) NotionDetails.** Defect found. The panel sends a title from exactly one place,
+  `saveTitle` on blur (the only other sender is `/tugas ubah`):
+  - The effect that follows `assignment.name` skips the update while the title textarea has
+    focus (`document.activeElement?.id !== "nd-title"`).
+  - `saveTitle` then compares that stale text with the *current* `assignment.name`, so the old
+    title counts as a change and is queued.
+  - `queueUpdate` took `base_name` and `synced_at` from the local row, which had just been
+    refreshed to Notion's title. The timestamp check and the base check therefore both passed,
+    and the old title was written (R3).
+- **(c) `refreshLocal` null.** Defect found. With `if (fresh && !p.force)` the conflict check was
+  skipped and the payload was written as it was (R4).
+- **Timestamps as the guard.** Weak spot found. Whenever `last_edited_time` does not show the
+  Notion edit, any title in the payload is written unchecked (R5).
+
+**Not proven: the exact UI event in Bas's run.** It was not observed live (there is no UI test
+harness, and the real Notion was not reachable). From the code, it is (a). The panel can only send
+a title Bas did not type when the title had focus while the local name changed. The likely timing:
+the panel's title field got focus during the 1 to 3 seconds the date write takes (the write calls
+`refreshLocal`, which changes the name), and the panel was left or closed afterwards, which fires
+blur. (c) and R5 are real defects whether or not they played a part in his run.
+
+### The fix (no timestamps): per-field compare-and-set
+
+- **Rust** (`notion_update_assignment(pageId, name?: {base, value}, date?: {base, value},
+  checkOnly?)`):
+  - It reads the page right before the PATCH, then for each field:
+    - Notion holds `value`: skip.
+    - Notion holds `base`: write.
+    - Otherwise: **not written**, reported as `{ field, notion }`.
+  - The other field is still written.
+  - Dates compare by day, or by instant when they have a time.
+  - It returns `{ written, conflicts, row }`. `checkOnly` never writes.
+  - The Done rule is unchanged.
+- **Outbox** (`notionOutbox.ts`):
+  - `queueUpdate` queues only fields that differ from the value Bas saw (`base_name` and
+    `base_due` from the panel; otherwise the local copy). It returns `"unchanged"` when nothing
+    differs.
+  - On merge, each field keeps the base from its first edit.
+  - `sendUpdate` does a `checkOnly` read and then `refreshLocal`. If that returns null, it stops
+    with `unverified` and writes nothing (fail safe). Then it does the CAS write.
+  - Conflicts become `failed` at once and carry `values: [{ field, mine, notion, notion_raw }]`.
+    The payload is cut down to the fields in conflict, and the local row shows Notion's value.
+  - `resolveConflict(id, "mine" | "notion")`:
+    - "mine" uses Notion's value at the time of the conflict as the new base, so a newer Notion
+      edit becomes a new conflict and is not overwritten. Retry does the same.
+    - "notion" drops Nox's edit (`resolved`).
+  - A new edit of a field in conflict settles that field.
+  - Never lost silently: a row is marked `sent` only if its payload did not change while it was
+    being sent, and a write queued during a flush makes that flush run again.
+- **Panel** (`NotionDetails`):
+  - The title's base is the text shown when typing began.
+  - An untouched title follows the latest name, even while focused.
+  - Blur sends nothing unless the text differs from what Bas saw, and the change carries that
+    base. Date and time changes carry `base_due`.
+  - A conflict shows Nox's and Notion's values with **Pakai nilai saya** and **Pakai nilai
+    Notion**.
+- **Row and Integrations:**
+  - The row chip reads "Juga diubah di Notion".
+  - Integrations shows the conflict with both values and the same two buttons, instead of Retry.
+- **Commands:** `/tugas ubah` and `/tugas tunda` with an unchanged value reply as before and send
+  nothing.
+
+Files: `src-tauri/src/notion.rs`, `src/lib/notionOutbox.ts`, `src/lib/notionOutbox.test.ts`,
+`src/lib/api.ts`, `src/lib/i18n.ts`, `src/lib/commandRunner.ts`, `src/dashboard/pages/Todos.tsx`,
+`src/dashboard/pages/Integrations.tsx`, `src/dashboard/todos/DetailsPanel.tsx`,
+`src/dashboard/todos/TodoRow.tsx`, `docs/ARCHITECTURE.md`. No migration: the new `resolved`
+status fits the free `status` text column. Old outbox rows still work: they always carried
+`base_name` and `base_due`, and `synced_at` and `force` are ignored.
+
+### Tests
+
+- **Rust** (mock HTTP):
+  - title changed in Notion, then the date in Nox: only Date is in the body
+  - also with a stale title sent along: the title is a conflict and is not in the body
+  - date changed in Notion, then the title in Nox
+  - both fields changed on both sides: no PATCH, two conflicts
+  - an old `last_edited_time` does not hide a change
+  - `checkOnly` never writes
+  - date compare by day or instant
+  - empty date base
+  - kept from before: the allow-list body, nothing sent when equal, 403 → `readOnly`, wrong
+    property type → `invalid`, archived → `notFound`, Done stale rule, minute rounding
+- **TypeScript** (fake Notion with CAS, real SQLite):
+  - title renamed in Notion then date in Nox: run three times, with `last_edited_time` in the
+    sync's minute, after it, and before it. Each time, the panel's stale title is then reported as
+    `"unchanged"`.
+  - a stale title sent along becomes a conflict
+  - date changed in Notion then title in Nox
+  - one field in conflict, the other written
+  - both fields in conflict, "use Notion's value"
+  - retry after a conflict ("use my value", including Notion changing again)
+  - a Notion edit between check and write
+  - re-editing a field in conflict settles it
+  - refresh fails → `unverified`, nothing written, Retry
+  - an edit merged in during a send is not lost
+  - a timed base is sent with the local offset
+  - kept from before: gating, merging, 403 not reverted plus the overlay, Done rules
+- The temporary repro file was removed after the fix. R3, R4 and R5 are covered by the new tests
+  above.
+
+### Not tested live
+
+- None of this ran against the real Notion API or in the running app:
+  - the real Notion PATCH and GET
+  - whether Notion returns a title's `plain_text` exactly as typed, which the title comparison
+    relies on
+  - date round trips with offsets
+  - the panel's focus and blur behaviour in WebView2
+  - the conflict UI on the Todos page and on Integrations: types and build only, no screenshot
+- The remaining race is not covered by tests: a Notion edit in the few hundred milliseconds between
+  Rust's GET and PATCH. Notion offers no conditional write.
+
+Manual check for Bas:
+
+1. Repeat the original test: rename in Notion, then change only the date in Nox. Notion should
+   keep "TES dari Notion" with the new date.
+2. Rename in Notion, then rename in Nox before a sync. The row should show "Juga diubah di Notion",
+   and both buttons should work.

@@ -104,8 +104,8 @@ export async function runCommand(cmd: Command, channel: Channel, now = new Date(
           cmd.kind === "notionEdit" ? { name: cmd.title } : { due_date: cmd.due_date, due_time: cmd.due_time ?? null };
         const r = await queueUpdate(item.notion_id, change);
         if (r === "off") return { kind: "notionOff" };
-        if (r !== "queued") return { kind: "taskMissing", n: cmd.n };
-        void flushOutbox();
+        if (r !== "queued" && r !== "unchanged") return { kind: "taskMissing", n: cmd.n };
+        if (r === "queued") void flushOutbox();
         return cmd.kind === "notionEdit"
           ? { kind: "notionRenamed", old: item.name, name: cmd.title }
           : { kind: "notionMoved", name: item.name, due_date: cmd.due_date, due_time: cmd.due_time };

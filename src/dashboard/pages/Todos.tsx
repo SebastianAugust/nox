@@ -28,7 +28,15 @@ import {
   type TodoPatch,
   type TodoRecord,
 } from "../../lib/todoRepo";
-import { failedWrites, queueCreate, queueSetDone, queueUpdate, type OutboxError } from "../../lib/notionOutbox";
+import {
+  failedWrites,
+  isConflict,
+  queueCreate,
+  queueSetDone,
+  queueUpdate,
+  resolveConflict,
+  type FailedWrite,
+} from "../../lib/notionOutbox";
 import { MoonStars } from "../../components/deco/Deco";
 import { usePomodoro } from "../../components/Pomodoro";
 import { ChunkyButton, Toggle } from "../../components/ui/controls";
@@ -79,8 +87,8 @@ type Data = {
   showNotion: boolean;
   /** "Notion writes" is on: Notion rows can be ticked, todos sent. */
   notionWrite: boolean;
-  /** Failed Done/title/date writes by Notion page id (shown on the row). */
-  notionFailed: Map<string, OutboxError>;
+  /** Failed Done/title/date writes (and conflicts) by Notion page id (shown on the row). */
+  notionFailed: Map<string, FailedWrite>;
   timeZone?: string;
 };
 
@@ -93,7 +101,7 @@ async function load(): Promise<Data> {
     courseNames(),
     notionSetUp ? getOpenAssignments(undefined, 300) : Promise.resolve([]),
     copiedNotionIds(),
-    notionSetUp ? failedWrites() : Promise.resolve(new Map<string, OutboxError>()),
+    notionSetUp ? failedWrites() : Promise.resolve(new Map<string, FailedWrite>()),
   ]);
   return {
     todos,
@@ -594,6 +602,7 @@ export default function PageTodos({
                           onPick={pick}
                           notionWritable={data.notionWrite}
                           notionFailed={item.kind === "notion" && data.notionFailed.has(item.key.slice(2))}
+                          notionConflict={item.kind === "notion" && isConflict(data.notionFailed.get(item.key.slice(2))?.error)}
                         />
                       ))}
                     </ul>
@@ -644,10 +653,15 @@ export default function PageTodos({
             copiedId={data.copied.get(openAssignment.notion_id) ?? null}
             today={today}
             writable={data.notionWrite}
-            failure={data.notionFailed.get(openAssignment.notion_id) ?? null}
+            failure={data.notionFailed.get(openAssignment.notion_id)?.error ?? null}
+            onResolve={(choice) => {
+              const f = data.notionFailed.get(openAssignment.notion_id);
+              if (f) void resolveConflict(f.id, choice).catch(fail);
+            }}
             onChange={(change) =>
-              // Optimistic (the local row changes now) and queued; a failure
-              // shows on the row and in Integrations, never reverted silently.
+              // Only the changed field, with the value Bas saw; optimistic and
+              // queued. A failure or conflict shows on the row and in
+              // Integrations, never reverted or overwritten silently.
               void queueUpdate(openAssignment.notion_id, change)
                 .then((r) => {
                   if (r === "off") return show({ text: t("api.writesOff"), tone: "info" });

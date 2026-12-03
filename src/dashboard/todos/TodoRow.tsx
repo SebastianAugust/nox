@@ -21,6 +21,7 @@ export const TodoRow = memo(function TodoRow({
   onPick,
   notionWritable,
   notionFailed,
+  notionConflict,
 }: {
   item: ListItem;
   record: TodoRecord | null;
@@ -35,6 +36,8 @@ export const TodoRow = memo(function TodoRow({
   notionWritable?: boolean;
   /** The last write of this Notion row to Notion failed (details in the panel and Integrations). */
   notionFailed?: boolean;
+  /** That failure is a conflict: the title or date was changed in Notion too. */
+  notionConflict?: boolean;
 }) {
   const notion = item.kind === "notion";
   const due = item.due_date ? dueChip(item.due_date, item.due_time, today) : null;
@@ -79,7 +82,7 @@ export const TodoRow = memo(function TodoRow({
           {notionFailed && (
             <span className="tchip tchip--overdue">
               <i className="ti ti-alert-triangle" aria-hidden="true" />
-              {t("todo.notion.writeFailed")}
+              {t(notionConflict ? "todo.notion.conflict" : "todo.notion.writeFailed")}
             </span>
           )}
         </span>

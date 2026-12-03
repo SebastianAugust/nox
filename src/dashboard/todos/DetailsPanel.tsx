@@ -17,9 +17,7 @@ import {
 } from "../../lib/todoRepo";
 import type { AssignmentRow } from "../../lib/db-helpers";
 import { apiErrorText } from "../../lib/api";
-
-/** An outbox failure: an API error or a conflict (both have a kind). */
-type ApiErrorLike = { kind: string };
+import { isConflict, type ConflictValue, type Field, type OutboxError } from "../../lib/notionOutbox";
 import { suggestSteps } from "../../lib/capture";
 import type { Priority } from "../../lib/todoParse";
 import { ChunkyButton, IconButton } from "../../components/ui/controls";
@@ -620,10 +618,30 @@ export function TodoDetails({
   );
 }
 
+/** A conflict value for display: a title, or a due "YYYY-MM-DD[ HH:MM]". */
+function conflictText(v: ConflictValue, side: "mine" | "notion", today: string): string {
+  const value = v[side];
+  if (!value) return t("todo.notion.empty");
+  if (v.field === "name") return value;
+  return dueChip(value.slice(0, 10), value.length >= 16 ? value.slice(11, 16) : null, today).text;
+}
+
+/** A title/date change from the panel: only what changed, with what Bas saw. */
+export type NotionChange = {
+  name?: string;
+  base_name?: string;
+  due_date?: string;
+  due_time?: string | null;
+  base_due?: string | null;
+};
+
 /**
  * The panel for a Notion assignment. Read-only, with "Add to my todos";
  * with "Notion writes" on, the title and date can be changed (sent to
- * Notion through the outbox; nothing else of the page is editable).
+ * Notion through the outbox; nothing else of the page is editable). Only a
+ * field Bas really changed is sent, together with the value he saw before
+ * the change, so an untouched title never travels with a date change, and
+ * a title that went stale while the field had focus is never sent back.
  */
 export function NotionDetails({
   assignment,
@@ -632,6 +650,7 @@ export function NotionDetails({
   writable = false,
   failure = null,
   onChange,
+  onResolve,
   onClose,
   onCopy,
   onOpenCopy,
@@ -640,9 +659,11 @@ export function NotionDetails({
   copiedId: number | null;
   today: string;
   writable?: boolean;
-  /** The last Done/title/date write for this page failed. */
-  failure?: ApiErrorLike | null;
-  onChange?: (change: { name?: string; due_date?: string; due_time?: string | null }) => void;
+  /** The last Done/title/date write for this page failed (or is in conflict). */
+  failure?: OutboxError | null;
+  onChange?: (change: NotionChange) => void;
+  /** Settle a conflict: keep Nox's value or Notion's. */
+  onResolve?: (choice: "mine" | "notion") => void;
   onClose: () => void;
   onCopy: () => void;
   onOpenCopy: (id: number) => void;
@@ -650,16 +671,34 @@ export function NotionDetails({
   const date = assignment.due_date.slice(0, 10);
   const time = assignment.due_date.length >= 16 ? assignment.due_date.slice(11, 16) : null;
   const [title, setTitle] = useState(assignment.name);
+  // The title as Bas saw it when he started typing: the compare-and-set base.
+  const seen = useRef(assignment.name);
+  const typed = useRef(assignment.name);
+  const shownId = useRef(assignment.notion_id);
+  const showTitle = (name: string) => {
+    seen.current = name;
+    typed.current = name;
+    setTitle(name);
+  };
   useEffect(() => {
-    if (document.activeElement?.id !== "nd-title") setTitle(assignment.name);
+    // The name changed underneath (sync, refresh): follow it unless Bas is
+    // in the middle of typing his own title.
+    const typing = document.activeElement?.id === "nd-title" && typed.current !== seen.current;
+    if (shownId.current !== assignment.notion_id || !typing) showTitle(assignment.name);
+    shownId.current = assignment.notion_id;
   }, [assignment.notion_id, assignment.name]);
   const editable = writable && !!onChange;
+  const conflict = isConflict(failure) ? failure : null;
 
   const saveTitle = () => {
     const next = title.trim();
-    if (!next) return setTitle(assignment.name);
-    if (next !== assignment.name) onChange?.({ name: next });
+    const base = seen.current;
+    // Empty, or what Bas saw: nothing changed, so nothing is sent.
+    if (!next || next === base.trim()) return showTitle(assignment.name);
+    onChange?.({ name: next, base_name: base });
+    seen.current = next;
   };
+  const fieldLabel = (f: Field) => t(f === "name" ? "todo.notion.fieldName" : "todo.notion.fieldDate");
 
   return (
     <aside id="todo-details" className="details" aria-label={t("todo.details.label")}>
@@ -675,14 +714,20 @@ export function NotionDetails({
               rows={1}
               value={title}
               maxLength={300}
-              onChange={(e) => setTitle(e.target.value)}
+              onFocus={() => {
+                if (typed.current === seen.current) showTitle(assignment.name);
+              }}
+              onChange={(e) => {
+                typed.current = e.target.value;
+                setTitle(e.target.value);
+              }}
               onBlur={saveTitle}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
                   e.currentTarget.blur();
                 }
-                if (e.key === "Escape") setTitle(assignment.name);
+                if (e.key === "Escape") showTitle(assignment.name);
               }}
             />
           </>
@@ -695,10 +740,32 @@ export function NotionDetails({
         <span className="badge-notion">NOTION</span>
         {t(editable ? "todo.notion.synced" : "todo.notion.readOnly")}
       </p>
-      {failure && (
-        <p className="field-error" role="alert">
-          {t("todo.notion.writeFailedHint", { reason: apiErrorText(failure, "notion") })}
-        </p>
+      {conflict ? (
+        <div className="field-error" role="alert">
+          <p>{t("todo.notion.conflictHint")}</p>
+          {(conflict.values ?? []).map((v) => (
+            <p key={v.field}>
+              <strong>{fieldLabel(v.field)}</strong> · {t("todo.notion.mine", { value: conflictText(v, "mine", today) })} ·{" "}
+              {t("todo.notion.theirs", { value: conflictText(v, "notion", today) })}
+            </p>
+          ))}
+          {onResolve && (
+            <p>
+              <button type="button" className="link-btn" onClick={() => onResolve("mine")}>
+                {t("todo.notion.useMine")}
+              </button>{" "}
+              <button type="button" className="link-btn" onClick={() => onResolve("notion")}>
+                {t("todo.notion.useNotion")}
+              </button>
+            </p>
+          )}
+        </div>
+      ) : (
+        failure && (
+          <p className="field-error" role="alert">
+            {t("todo.notion.writeFailedHint", { reason: apiErrorText(failure, "notion") })}
+          </p>
+        )
       )}
       <div className="details__row">
         <div className="details__field">
@@ -713,14 +780,16 @@ export function NotionDetails({
                 aria-label={t("todo.details.date")}
                 value={date}
                 required
-                onChange={(e) => e.target.value && onChange?.({ due_date: e.target.value, due_time: time })}
+                onChange={(e) =>
+                  e.target.value && onChange?.({ due_date: e.target.value, due_time: time, base_due: assignment.due_date })
+                }
               />
               <input
                 type="time"
                 className="field details__input details__input--time"
                 aria-label={t("todo.details.time")}
                 value={time ?? ""}
-                onChange={(e) => onChange?.({ due_date: date, due_time: e.target.value || null })}
+                onChange={(e) => onChange?.({ due_date: date, due_time: e.target.value || null, base_due: assignment.due_date })}
               />
             </div>
           ) : (

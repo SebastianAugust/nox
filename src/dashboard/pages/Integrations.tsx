@@ -27,7 +27,16 @@ import { PlaceSelect } from "../widgets/Places";
 import { ChunkyButton, Tag, Toggle, type TagTone } from "../../components/ui/controls";
 import { SettingRow, TextSetting } from "../widgets/SettingControls";
 import { SecretField } from "../widgets/SecretField";
-import { flushOutbox, outboxStatus, retryOutbox, type OutboxRow } from "../../lib/notionOutbox";
+import {
+  flushOutbox,
+  isConflict,
+  outboxStatus,
+  resolveConflict,
+  retryOutbox,
+  type ConflictValue,
+  type OutboxError,
+  type OutboxRow,
+} from "../../lib/notionOutbox";
 import { addFeed, getFeeds, MAX_FEEDS, removeFeed, setFeedEnabled, type CalendarFeed } from "../../lib/calendar";
 import {
   connectGoogle,
@@ -753,6 +762,11 @@ export default function PageIntegrations() {
   );
 }
 
+/** A conflict value as text: the title, or the due as stored ("YYYY-MM-DD[ HH:MM]"). */
+function conflictValue(v: ConflictValue, side: "mine" | "notion"): string {
+  return v[side] ?? t("todo.notion.empty");
+}
+
 /**
  * The opt-in for Notion writes (Done checkbox, title and date, new assignments) and
  * what the outbox holds: pending writes, and failed ones with Retry.
@@ -786,15 +800,41 @@ function NotionWrites({ configured }: { configured: boolean }) {
         <div className="sync-row">
           <div className="sync-row__text">
             {status.pending > 0 && <span>{t(on ? "int.notion.outboxPending" : "int.notion.outboxHeld", { n: status.pending })}</span>}
-            {status.failed.map((f) => (
-              <p key={f.id} className="field-error" role="alert">
-                {t(f.op === "create" ? "int.notion.failedCreate" : f.op === "update" ? "int.notion.failedUpdate" : "int.notion.failedDone", { title: f.title })}{" "}
-                {f.last_error ? apiErrorText(JSON.parse(f.last_error), "notion") : ""}{" "}
-                <button type="button" className="link-btn" onClick={() => void retryOutbox(f.id).then(() => flushOutbox())}>
-                  {t("int.notion.retry")}
-                </button>
-              </p>
-            ))}
+            {status.failed.map((f) => {
+              const err = f.last_error ? (JSON.parse(f.last_error) as OutboxError) : null;
+              if (f.op === "update" && isConflict(err)) {
+                // A conflict is never retried blindly: Bas picks which value stays.
+                return (
+                  <div key={f.id} className="field-error" role="alert">
+                    <p>{t("int.notion.conflictUpdate", { title: f.title })}</p>
+                    {(err.values ?? []).map((v) => (
+                      <p key={v.field}>
+                        <strong>{t(v.field === "name" ? "todo.notion.fieldName" : "todo.notion.fieldDate")}</strong> ·{" "}
+                        {t("todo.notion.mine", { value: conflictValue(v, "mine") })} ·{" "}
+                        {t("todo.notion.theirs", { value: conflictValue(v, "notion") })}
+                      </p>
+                    ))}
+                    <p>
+                      <button type="button" className="link-btn" onClick={() => void resolveConflict(f.id, "mine").catch(console.error)}>
+                        {t("todo.notion.useMine")}
+                      </button>{" "}
+                      <button type="button" className="link-btn" onClick={() => void resolveConflict(f.id, "notion").catch(console.error)}>
+                        {t("todo.notion.useNotion")}
+                      </button>
+                    </p>
+                  </div>
+                );
+              }
+              return (
+                <p key={f.id} className="field-error" role="alert">
+                  {t(f.op === "create" ? "int.notion.failedCreate" : f.op === "update" ? "int.notion.failedUpdate" : "int.notion.failedDone", { title: f.title })}{" "}
+                  {err ? apiErrorText(err, "notion") : ""}{" "}
+                  <button type="button" className="link-btn" onClick={() => void retryOutbox(f.id).then(() => flushOutbox())}>
+                    {t("int.notion.retry")}
+                  </button>
+                </p>
+              );
+            })}
           </div>
         </div>
       )}

@@ -135,7 +135,7 @@ with that `pomodoro_sessions.todo_id`).
 | `secret_exists(name)` | both | `bool`, never the value |
 | `notion_query_database(databaseId)` | pet (sync) | every row: `{ id, archived, properties, lastEditedTime }` |
 | `notion_set_done(pageId, done, syncedAt?)` | pet (outbox) | reads the page, then sets only its Done checkbox; `{ stale, written, row }`; needs `notion_write_enabled` |
-| `notion_update_assignment(pageId, name?, dateIso?, syncedAt?)` | pet (outbox) | reads the page, then sets only its title and/or date (only what differs); `{ stale, written, row }`; needs `notion_write_enabled` |
+| `notion_update_assignment(pageId, name?: { base, value }, date?: { base, value }, checkOnly?)` | pet (outbox) | reads the page right before the PATCH and sets only its title and/or date, each only while Notion still holds `base` (compare-and-set); `{ written, conflicts: [{ field, notion }], row }`; `checkOnly` writes nothing; needs `notion_write_enabled` |
 | `notion_create_assignment(databaseId, name, dateIso?, coursePageId?, existingSince?)` | pet (outbox) | `{ pageId, existed }`; with `existingSince` it first looks for a page an earlier attempt made |
 | `weather_geocode(name)` | both | places |
 | `weather_fetch(latitude, longitude)` | both | current + today's forecast |
@@ -376,9 +376,10 @@ Off until Bas turns on **Notion writes** (`notion_write_enabled`, migration
   checkbox. Nothing else is sent.
 - **Create**: `notion_create_assignment` POSTs a page with only the title,
   date and course relation properties.
-- **Update**: `notion_update_assignment` reads the page first (title and date
-  properties must have the title and date types), then PATCHes only the
-  title and/or date, and only the ones that differ from Notion's value.
+- **Update**: `notion_update_assignment` reads the page right before the
+  PATCH (title and date properties must have the title and date types), then
+  PATCHes only the title and/or date, each only under the compare-and-set
+  rule below.
 
 Property names come from the mapping settings (`notion_map_*`, default the
 template's Name, Date, Courses, Done), are checked, and are the only keys a
@@ -388,22 +389,51 @@ moves or edits anything else, or touches another database. A 403 on a write
 becomes `readOnly` ("enable Update/Insert content"). Ids are 32 hex digits;
 dates and `syncedAt` are checked before they reach a request.
 
-**Conflict rule** (Done and Update). Each queued write keeps the local
-copy's `last_synced_at` from when Bas made the edit (`synced_at` in the
-payload), plus, for updates, the title and date he saw (`base_name`,
-`base_due`). Rust reads the page; if Notion's `last_edited_time` is at or
-after that sync time (rounded down to the minute, Notion's precision),
-nothing is written and the fresh page comes back `stale`. The outbox then
-refreshes the local row from it (`refreshLocal`: same mapping as the sync,
-`last_synced_at` = now) and calls again without `syncedAt`, so the write
-lands on fresh data and other properties are never touched. If the very
-title or date Nox wants to change was also changed in Notion, Notion wins:
-the row becomes `failed` with `{ kind: "conflict", fields }` at once (no
-retries), and Retry on Integrations sends Nox's value anyway (`force`).
+**Conflict rule for title and date: per-field compare-and-set, no
+timestamps.**
+
+- An update holds only the fields Bas really changed (a diff, never the
+  whole form). Each field carries its base, the value he saw before the
+  change: `base_name`, and `base_due` (or `base_date_iso`, Notion's raw start,
+  after "use my value"). The details panel passes the title it showed when
+  typing began. A title that went stale while the field had focus is never
+  sent: "unchanged" equals the base he saw, not the newest local copy.
+- Sending is two calls. First a `checkOnly` read; the local row is refreshed
+  from it (`refreshLocal`, same mapping as the sync). If it cannot be
+  refreshed, nothing is written: the row fails as `unverified`, with Retry.
+- Then the write. Rust reads the page again right before the PATCH, per
+  field:
+  - Notion already holds the new value: nothing to write.
+  - Notion holds the base: the field is written.
+  - Notion holds anything else: the field is **not** written and comes back
+    as a conflict with Notion's value. The other field is still written.
+  Dates compare as the same day (date only) or the same instant (with a
+  time; offsets and `.000` may differ). An empty base matches an empty date.
+- A conflict is never settled silently.
+  - The row becomes `failed` at once with `{ kind: "conflict", fields,
+    values: [{ field, mine, notion, notion_raw }] }`. Its payload is cut
+    down to the fields in conflict, and the local row shows Notion's value.
+  - The Todos row shows "Changed in Notion too". The details panel and
+    Integrations show Nox's value next to Notion's, with **Use my value**
+    and **Use Notion's value**.
+  - "Use my value" (also what Retry does) makes Notion's value at the time
+    of the conflict the new base. If Notion changed again since, that is a
+    new conflict, not an overwrite.
+  - "Use Notion's value" drops Nox's edit (status `resolved`).
+  - A new edit of a field in conflict also settles that field.
+- Left open: Notion has no conditional PATCH. A Notion edit that lands in
+  the few hundred milliseconds between Rust's read and its PATCH can still
+  be overwritten.
+
+**Conflict rule for Done** (unchanged). Each queued Done keeps the local
+copy's `last_synced_at` from when Bas ticked it (`synced_at`). Rust reads
+the page; if Notion's `last_edited_time` is at or after that time (rounded
+down to the minute), nothing is written and the fresh page comes back
+`stale`. The outbox refreshes the local row from it and writes Done on top.
 
 **Outbox** (`notion_outbox`, `src/lib/notionOutbox.ts`): every write is a row
 first (`set_done`, `create` or `update`, JSON payload, `pending | sent |
-failed`, attempts, last error). The pet window sends pending rows after every
+failed | resolved`, attempts, last error). The pet window sends pending rows after every
 sync (so on start), and when `notion:outbox` says one was queued. Five failed
 attempts make a row `failed`, shown on Integrations with Retry and on the
 Todos row ("Not saved to Notion"); a failed write is not reverted locally.
@@ -411,8 +441,11 @@ After each sync, `applyOutboxOverlay` puts pending and failed (not
 conflicting) edits back on top of what the sync wrote, so an unsent edit
 never disappears silently. While writes are off, rows wait and attempts are
 not counted. A pending Done for the same page is updated, not doubled (Undo);
-a pending update for the same page is merged (newest title/date, first
-edit's base and sync time).
+a pending update for the same page is merged (newest value per field, each
+field keeping the base from its first edit; a field typed back to its base
+drops out). A row is marked `sent` only if its payload is still the one that
+was sent. An edit merged in meanwhile stays `pending`, and a write queued
+during a flush makes that flush run once more.
 
 Creates are not idempotent in Notion. After an attempt that may have reached
 Notion (timeout, offline, bad response, 5xx), the row gets
